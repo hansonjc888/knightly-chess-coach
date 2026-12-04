@@ -18,9 +18,12 @@ export interface EvalScore {
 }
 
 export interface CoachingExplanation {
+  concept: string;
   headline: string;
-  body: string;
+  whatWentWrong: string;
+  whyBestWorks: string;
   takeaway: string;
+  checklist: string[];
   tags: string[];
 }
 
@@ -43,8 +46,14 @@ export interface AnalyzedMove {
   bestMoveUci: string;
   /** Best move in SAN from fenBefore */
   bestMoveSan: string;
-  /** Principal variation in SAN moves from fenBefore */
+  /** Principal variation in UCI from fenBefore */
+  bestPvUci: string[];
+  /** Principal variation in SAN from fenBefore */
   bestPvSan: string[];
+  /** Opponent's best refutation line in UCI from fenAfter */
+  refutationPvUci: string[];
+  /** Opponent's best refutation line in SAN from fenAfter */
+  refutationPvSan: string[];
   classification: MoveClassification;
   isCritical: boolean;
   coaching: CoachingExplanation;

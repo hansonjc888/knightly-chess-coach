@@ -21,7 +21,7 @@ import {
 } from './services/stockfishEngine';
 import { type BoardArrow, ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
-import { CoachPanel, type RetryState } from './components/CoachPanel';
+import { CoachPanel, type LinePreviewState, type RetryState } from './components/CoachPanel';
 import { GamePickerModal } from './components/GamePickerModal';
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
@@ -37,6 +37,27 @@ function computeMaterialDiff(fen: string): number {
     }
   }
   return diff;
+}
+
+function replayUciSteps(startFen: string, uciMoves: string[], count: number) {
+  const chess = new Chess(startFen);
+  let lastMove: { from: string; to: string } | null = null;
+  for (let i = 0; i < Math.min(count, uciMoves.length); i++) {
+    const uci = uciMoves[i];
+    if (!uci || uci.length < 4) break;
+    try {
+      const m = chess.move({
+        from: uci.slice(0, 2) as Square,
+        to: uci.slice(2, 4) as Square,
+        promotion: uci.length === 5 ? uci[4] : undefined,
+      });
+      if (!m) break;
+      lastMove = { from: m.from, to: m.to };
+    } catch {
+      break;
+    }
+  }
+  return { fen: chess.fen(), lastMove };
 }
 
 const INITIAL_RETRY: RetryState = {
@@ -66,6 +87,7 @@ export function App() {
   const [progress, setProgress] = useState({ completed: 0, total: 0 });
   const [currentPly, setCurrentPly] = useState(0);
   const [retryState, setRetryState] = useState<RetryState>(INITIAL_RETRY);
+  const [linePreview, setLinePreview] = useState<LinePreviewState | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -88,6 +110,7 @@ export function App() {
     setAnalyzedMoves([]);
     setCurrentPly(0);
     setRetryState(INITIAL_RETRY);
+    setLinePreview(null);
     setOrientation(activeGame.userColor ?? 'w');
     setIsAnalyzing(true);
     setProgress({ completed: 0, total: parsedGame.fens.length });
@@ -148,6 +171,7 @@ export function App() {
       const clamped = Math.max(0, Math.min(parsedGame.moves.length, ply));
       setCurrentPly(clamped);
       setRetryState(INITIAL_RETRY);
+      setLinePreview(null);
     },
     [parsedGame.moves.length]
   );
@@ -194,39 +218,47 @@ export function App() {
 
   const currentMove = currentPly > 0 ? analyzedMoves[currentPly - 1] ?? null : null;
 
-  // Determine FEN displayed on the board (rewinds to fenBefore during Retry mode)
+  const previewReplay = useMemo(() => {
+    if (!linePreview || !currentMove) return null;
+    if (linePreview.mode === 'best') {
+      return replayUciSteps(currentMove.fenBefore, currentMove.bestPvUci, linePreview.step);
+    }
+    return replayUciSteps(currentMove.fenAfter, currentMove.refutationPvUci, linePreview.step);
+  }, [linePreview, currentMove]);
+
+  // Determine FEN displayed on the board
   const displayedFen = useMemo(() => {
+    if (previewReplay) return previewReplay.fen;
     if (retryState.active && currentMove) {
       return retryState.status === 'solved'
-        ? (() => {
-            const c = new Chess(currentMove.fenBefore);
-            try {
-              c.move({
-                from: currentMove.bestMoveUci.slice(0, 2) as Square,
-                to: currentMove.bestMoveUci.slice(2, 4) as Square,
-                promotion:
-                  currentMove.bestMoveUci.length === 5 ? currentMove.bestMoveUci[4] : 'q',
-              });
-            } catch {
-              return currentMove.fenBefore;
-            }
-            return c.fen();
-          })()
+        ? replayUciSteps(currentMove.fenBefore, [currentMove.bestMoveUci], 1).fen
         : currentMove.fenBefore;
     }
     return parsedGame.fens[currentPly] ?? parsedGame.fens[0];
-  }, [retryState, currentMove, parsedGame.fens, currentPly]);
+  }, [previewReplay, retryState, currentMove, parsedGame.fens, currentPly]);
 
   const displayedEval = useMemo(() => {
+    if (linePreview && currentMove) {
+      return linePreview.mode === 'best' ? currentMove.evalBefore : currentMove.evalAfter;
+    }
     if (retryState.active && currentMove) return currentMove.evalBefore;
     if (currentMove) return currentMove.evalAfter;
     if (analyzedMoves[0]) return analyzedMoves[0].evalBefore;
     return null;
-  }, [retryState.active, currentMove, analyzedMoves]);
+  }, [linePreview, retryState.active, currentMove, analyzedMoves]);
 
   // Coaching arrows on the board
   const boardArrows = useMemo<BoardArrow[]>(() => {
     if (!currentMove) return [];
+    if (previewReplay && previewReplay.lastMove) {
+      return [
+        {
+          from: previewReplay.lastMove.from,
+          to: previewReplay.lastMove.to,
+          color: linePreview?.mode === 'best' ? '#257a55' : '#be2e2e',
+        },
+      ];
+    }
     if (retryState.active) {
       if (retryState.status === 'solved' && currentMove.bestMoveUci.length >= 4) {
         return [
@@ -254,14 +286,15 @@ export function App() {
       });
     }
     return arrows;
-  }, [currentMove, retryState]);
+  }, [currentMove, previewReplay, linePreview?.mode, retryState]);
 
   const boardBadge = useMemo(() => {
-    if (!currentMove || retryState.active) return null;
+    if (!currentMove || retryState.active || linePreview) return null;
     return { square: currentMove.to, classification: currentMove.classification };
-  }, [currentMove, retryState.active]);
+  }, [currentMove, retryState.active, linePreview]);
 
   const lastMoveHighlight = useMemo(() => {
+    if (previewReplay) return previewReplay.lastMove;
     if (retryState.active) {
       if (retryState.status === 'solved' && currentMove && currentMove.bestMoveUci.length >= 4) {
         return {
@@ -274,7 +307,7 @@ export function App() {
     if (currentPly === 0) return null;
     const raw = parsedGame.moves[currentPly - 1];
     return raw ? { from: raw.from, to: raw.to } : null;
-  }, [retryState, currentMove, currentPly, parsedGame.moves]);
+  }, [previewReplay, retryState, currentMove, currentPly, parsedGame.moves]);
 
   // Handle user attempt during Retry This Moment
   const handleRetryMove = (from: string, to: string) => {
@@ -322,13 +355,42 @@ export function App() {
     <div className="app-shell">
       <header className="top-bar">
         <div className="top-bar-inner">
-          <div className="brand">
-            <div className="brand-mark" aria-hidden="true">
-              <Crown size={18} />
+          <div className="brand-row">
+            <div className="brand">
+              <div className="brand-mark" aria-hidden="true">
+                <Crown size={18} />
+              </div>
+              <div>
+                <h1 className="brand-title">Knightly</h1>
+                <div className="brand-sub">Chess.com Coach · Stockfish 19</div>
+              </div>
             </div>
-            <div>
-              <h1 className="brand-title">Knightly</h1>
-              <div className="brand-sub">Chess.com Game Coach · Stockfish 19</div>
+
+            <div className="header-actions mobile-only-actions">
+              {chessComGames.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-compact"
+                  onClick={() => {
+                    setModalTab('chesscom');
+                    setModalOpen(true);
+                  }}
+                >
+                  <FolderOpen size={14} />
+                  <span>{chessComGames.length}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-secondary btn-compact"
+                onClick={() => {
+                  setModalTab('pgn');
+                  setModalOpen(true);
+                }}
+              >
+                <FileText size={14} />
+                <span>PGN</span>
+              </button>
             </div>
           </div>
 
@@ -339,7 +401,7 @@ export function App() {
                 id="chesscom-username-input"
                 className="username-input"
                 type="text"
-                placeholder="Enter your Chess.com username…"
+                placeholder="Chess.com username…"
                 value={usernameInput}
                 onChange={(e) => setUsernameInput(e.target.value)}
                 aria-label="Chess.com username"
@@ -355,7 +417,7 @@ export function App() {
             </form>
           </div>
 
-          <div className="header-actions">
+          <div className="header-actions desktop-only-actions">
             {chessComGames.length > 0 && (
               <button
                 type="button"
@@ -494,7 +556,7 @@ export function App() {
             <button
               id="next-critical-btn"
               type="button"
-              className="btn btn-primary"
+              className="btn btn-primary next-critical-btn"
               onClick={jumpToNextCritical}
               disabled={criticalPlies.length === 0}
             >
@@ -518,6 +580,7 @@ export function App() {
           retryState={retryState}
           onStartRetry={(ply) => {
             setCurrentPly(ply);
+            setLinePreview(null);
             setRetryState({
               active: true,
               targetPly: ply,
@@ -531,6 +594,23 @@ export function App() {
           onRevealBestMove={() =>
             setRetryState((prev) => ({ ...prev, status: 'solved', showHint: false }))
           }
+          linePreview={linePreview}
+          onStartLinePreview={(mode) => {
+            setRetryState(INITIAL_RETRY);
+            setLinePreview({ mode, step: 1 });
+          }}
+          onStepLinePreview={(delta) => {
+            setLinePreview((prev) => {
+              if (!prev || !currentMove) return prev;
+              const maxLen =
+                prev.mode === 'best'
+                  ? currentMove.bestPvSan.length
+                  : currentMove.refutationPvSan.length;
+              const nextStep = Math.max(1, Math.min(maxLen, prev.step + delta));
+              return { ...prev, step: nextStep };
+            });
+          }}
+          onExitLinePreview={() => setLinePreview(null)}
         />
       </main>
 

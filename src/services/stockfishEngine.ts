@@ -90,7 +90,6 @@ export function computeGameSummary(moves: AnalyzedMove[]): GameSummary {
 
   for (const m of moves) {
     counts[m.color][m.classification] += 1;
-    // Lichess-style per-move accuracy curve from win% loss
     const moveAcc = Math.max(
       0,
       Math.min(100, 103.1668 * Math.exp(-0.04354 * m.winPctLoss) - 3.1669)
@@ -181,7 +180,6 @@ class StockfishWorkerClient {
           const parts = line.split(/\s+/);
           const bestMoveUci = parts[1] && parts[1] !== '(none)' ? parts[1] : '';
 
-          // Normalize from side-to-move to White's perspective
           const sideToMove = fen.split(' ')[1];
           const flip = sideToMove === 'b' ? -1 : 1;
 
@@ -310,8 +308,16 @@ export async function analyzeGameWithStockfish(
       const moverWinAfter =
         move.color === 'w' ? evalAfter.whiteWinPct : 100 - evalAfter.whiteWinPct;
 
-      const bestPvSan = uciLineToSan(move.fenBefore, beforeRaw.pvUci.length > 0 ? beforeRaw.pvUci : [beforeRaw.bestMoveUci]);
+      const bestPvUci = (
+        beforeRaw.pvUci.length > 0 ? beforeRaw.pvUci : beforeRaw.bestMoveUci ? [beforeRaw.bestMoveUci] : []
+      ).slice(0, 6);
+      const bestPvSan = uciLineToSan(move.fenBefore, bestPvUci, 6);
       const bestMoveSan = bestPvSan[0] ?? beforeRaw.bestMoveUci;
+
+      const refutationPvUci = (
+        afterRaw.pvUci.length > 0 ? afterRaw.pvUci : afterRaw.bestMoveUci ? [afterRaw.bestMoveUci] : []
+      ).slice(0, 6);
+      const refutationPvSan = uciLineToSan(move.fenAfter, refutationPvUci, 6);
 
       const { classification, isCritical, winPctLoss } = classifyMove({
         playedUci: move.uci,
@@ -331,6 +337,8 @@ export async function analyzeGameWithStockfish(
         bestMoveSan,
         bestMoveUci: beforeRaw.bestMoveUci,
         bestPvSan,
+        refutationPvUci,
+        refutationPvSan,
         color: move.color,
         moveNumber: move.moveNumber,
         evalBefore,
@@ -346,7 +354,10 @@ export async function analyzeGameWithStockfish(
         winPctLoss,
         bestMoveUci: beforeRaw.bestMoveUci,
         bestMoveSan,
+        bestPvUci,
         bestPvSan,
+        refutationPvUci,
+        refutationPvSan,
         classification,
         isCritical,
         coaching,

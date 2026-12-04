@@ -1,11 +1,16 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Compass,
   Eye,
   Lightbulb,
+  Play,
   RotateCcw,
+  ShieldAlert,
   Sparkles,
   Target,
 } from 'lucide-react';
@@ -26,6 +31,11 @@ export interface RetryState {
   showHint: boolean;
 }
 
+export interface LinePreviewState {
+  mode: 'best' | 'refutation';
+  step: number; // 1..moves.length
+}
+
 interface CoachPanelProps {
   game: ChessComGame;
   moves: AnalyzedMove[];
@@ -41,6 +51,10 @@ interface CoachPanelProps {
   onExitRetry: () => void;
   onToggleHint: () => void;
   onRevealBestMove: () => void;
+  linePreview: LinePreviewState | null;
+  onStartLinePreview: (mode: 'best' | 'refutation') => void;
+  onStepLinePreview: (delta: number) => void;
+  onExitLinePreview: () => void;
 }
 
 const CLS_LABELS: Record<MoveClassification, { label: string; symbol: string; color: string; bg: string }> = {
@@ -67,6 +81,10 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
   onExitRetry,
   onToggleHint,
   onRevealBestMove,
+  linePreview,
+  onStartLinePreview,
+  onStepLinePreview,
+  onExitLinePreview,
 }) => {
   const [listTab, setListTab] = useState<'moments' | 'moves'>('moments');
   const [onlyMyMoments, setOnlyMyMoments] = useState<boolean>(true);
@@ -96,6 +114,11 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
   }, [moves]);
 
   const pct = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
+
+  const activeLineSan = useMemo(() => {
+    if (!currentMove || !linePreview) return [];
+    return linePreview.mode === 'best' ? currentMove.bestPvSan : currentMove.refutationPvSan;
+  }, [currentMove, linePreview]);
 
   return (
     <div className="coach-column">
@@ -257,7 +280,7 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                   ) : (
                     <>
                       <Target size={16} color="var(--accent)" />
-                      Retry Move {currentMove.moveNumber}: Find a better move than {currentMove.san}
+                      Retry Move {currentMove.moveNumber}: Beat {currentMove.san}
                     </>
                   )}
                 </span>
@@ -272,8 +295,8 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
               </div>
               <p className="coach-body" style={{ fontSize: 13 }}>
                 {retryState.status === 'solved'
-                  ? `You found ${currentMove.bestMoveSan}! ${currentMove.coaching.takeaway}`
-                  : 'Click or drag a piece on the board to play a stronger continuation.'}
+                  ? `You found ${currentMove.bestMoveSan}! ${currentMove.coaching.whyBestWorks}`
+                  : 'Tap or drag a piece on the board to play a stronger continuation.'}
               </p>
               {retryState.status !== 'solved' && (
                 <div className="coach-actions">
@@ -299,41 +322,144 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                     {currentMove.san} — {CLS_LABELS[currentMove.classification].label}
                   </span>
                 </span>
-                <span className="eval-delta">
-                  {formatEval(currentMove.evalBefore)} → {formatEval(currentMove.evalAfter)}
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="concept-pill">{currentMove.coaching.concept}</span>
+                  <span className="eval-delta">
+                    {formatEval(currentMove.evalBefore)} → {formatEval(currentMove.evalAfter)}
+                  </span>
+                </div>
               </div>
 
               <h3 className="coach-headline">{currentMove.coaching.headline}</h3>
-              <p className="coach-body">{currentMove.coaching.body}</p>
 
-              {currentMove.bestMoveSan && currentMove.classification !== 'best' && (
-                <div className="pv-strip">
-                  <span className="pv-label">Best: {currentMove.bestMoveSan}</span>
-                  {currentMove.bestPvSan.length > 1 && (
-                    <span className="pv-moves">
-                      ({currentMove.bestPvSan.slice(0, 5).join(' ')})
+              {/* Interactive Line Preview Banner */}
+              {linePreview && activeLineSan.length > 0 && (
+                <div className={`line-preview-bar ${linePreview.mode}`}>
+                  <div className="line-preview-top">
+                    <span className="line-preview-title">
+                      {linePreview.mode === 'best'
+                        ? `Playing Best Line (${linePreview.step}/${activeLineSan.length})`
+                        : `Seeing Punishment (${linePreview.step}/${activeLineSan.length})`}
                     </span>
-                  )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost"
+                      style={{ padding: '2px 8px', fontSize: 12 }}
+                      onClick={onExitLinePreview}
+                    >
+                      Back to Game
+                    </button>
+                  </div>
+                  <div className="line-preview-moves">
+                    {activeLineSan.map((san, idx) => (
+                      <span
+                        key={`${san}-${idx}`}
+                        className={`pv-token ${idx + 1 === linePreview.step ? 'active' : ''}`}
+                      >
+                        {san}
+                      </span>
+                    ))}
+                  </div>
+                  <div className="line-preview-controls">
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      disabled={linePreview.step <= 1}
+                      onClick={() => onStepLinePreview(-1)}
+                    >
+                      <ChevronLeft size={14} /> Prev
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      style={{ padding: '4px 10px', fontSize: 12 }}
+                      disabled={linePreview.step >= activeLineSan.length}
+                      onClick={() => onStepLinePreview(1)}
+                    >
+                      Next <ChevronRight size={14} />
+                    </button>
+                  </div>
                 </div>
               )}
 
-              <div className="coach-takeaway">
-                <Compass size={16} style={{ flexShrink: 0, marginTop: 2, color: 'var(--accent)' }} />
-                <span>{currentMove.coaching.takeaway}</span>
+              {/* Structured Teaching Breakdown */}
+              <div className="lesson-grid">
+                <div className="lesson-block">
+                  <div className="lesson-block-title">
+                    <ShieldAlert size={13} />
+                    {currentMove.classification === 'best' || currentMove.classification === 'good'
+                      ? 'Assessment'
+                      : 'What Went Wrong'}
+                  </div>
+                  <p className="coach-body">{currentMove.coaching.whatWentWrong}</p>
+                </div>
+
+                {currentMove.classification !== 'best' && currentMove.bestMoveSan && (
+                  <div className="lesson-block best">
+                    <div className="lesson-block-title">
+                      <BookOpen size={13} />
+                      Why {currentMove.bestMoveSan} Is Better
+                    </div>
+                    <p className="coach-body">{currentMove.coaching.whyBestWorks}</p>
+                  </div>
+                )}
               </div>
 
-              {currentMove.isCritical && (
+              {/* Actionable Habits Checklist for Critical Moments */}
+              {currentMove.coaching.checklist.length > 0 ? (
+                <div className="checklist-box">
+                  <div className="checklist-title">
+                    <Compass size={14} />
+                    How to spot this next time
+                  </div>
+                  <ul className="checklist-list">
+                    {currentMove.coaching.checklist.map((item, idx) => (
+                      <li key={idx}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <div className="coach-takeaway">
+                  <Compass size={15} style={{ flexShrink: 0, marginTop: 2, color: 'var(--accent)' }} />
+                  <span>{currentMove.coaching.takeaway}</span>
+                </div>
+              )}
+
+              {/* Interactive Action Buttons */}
+              {currentMove.classification !== 'best' && (
                 <div className="coach-actions">
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    id="retry-moment-btn"
-                    onClick={() => onStartRetry(currentMove.ply)}
-                  >
-                    <RotateCcw size={14} />
-                    Retry This Moment
-                  </button>
+                  {currentMove.isCritical && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      id="retry-moment-btn"
+                      onClick={() => onStartRetry(currentMove.ply)}
+                    >
+                      <RotateCcw size={14} />
+                      Retry Moment
+                    </button>
+                  )}
+                  {currentMove.bestPvUci.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => onStartLinePreview('best')}
+                    >
+                      <Play size={13} />
+                      Play Best Line
+                    </button>
+                  )}
+                  {currentMove.isCritical && currentMove.refutationPvUci.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary"
+                      onClick={() => onStartLinePreview('refutation')}
+                    >
+                      <Eye size={13} />
+                      See Punishment
+                    </button>
+                  )}
                 </div>
               )}
             </>
@@ -345,10 +471,10 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
               </div>
               <p className="coach-body">
                 {criticalMoments.length > 0
-                  ? `Stockfish found ${criticalMoments.length} critical moment${criticalMoments.length === 1 ? '' : 's'} to study. Click any moment below or press the Next Critical Moment button under the board.`
+                  ? `Stockfish found ${criticalMoments.length} critical moment${criticalMoments.length === 1 ? '' : 's'} to study. Tap any moment below or press Next Critical Moment under the board.`
                   : isAnalyzing
                     ? 'Stockfish 19 is scanning each move to pinpoint blunders, mistakes, and missed wins…'
-                    : 'Step through the moves with the arrow keys (← / →) or click any point on the evaluation timeline.'}
+                    : 'Step through the moves or tap any point on the evaluation timeline.'}
               </p>
             </div>
           )}
@@ -427,7 +553,9 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                               Best: {m.bestMoveSan}
                             </span>
                           </div>
-                          <div className="moment-sub">{m.coaching.headline}</div>
+                          <div className="moment-sub">
+                            {m.coaching.concept} · {m.coaching.headline}
+                          </div>
                         </div>
                       </div>
                       <span className="eval-delta" style={{ flexShrink: 0 }}>
