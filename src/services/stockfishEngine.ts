@@ -198,6 +198,91 @@ class StockfishWorkerClient {
     });
   }
 
+  public async evaluateMultiPv(
+    fen: string,
+    depth = 11,
+    multiPv = 3
+  ): Promise<{ cp: number; mate: number | null; moveUci: string; pvUci: string[] }[]> {
+    await this.ensureWorker();
+    const w = this.worker!;
+
+    return new Promise((resolve) => {
+      const lines = new Map<number, { cp: number; mate: number | null; pvUci: string[] }>();
+
+      const onMsg = (e: MessageEvent) => {
+        const line = typeof e.data === 'string' ? e.data : String(e.data ?? '');
+
+        if (line.startsWith('info ') && line.includes(' score ') && line.includes(' pv ')) {
+          const mpvMatch = line.match(/multipv (\d+)/);
+          const idx = mpvMatch ? parseInt(mpvMatch[1], 10) : 1;
+          const cpMatch = line.match(/score cp (-?\d+)/);
+          const mateMatch = line.match(/score mate (-?\d+)/);
+          const pvMatch = line.match(/\spv\s+(.+)$/);
+
+          let cp = 0;
+          let mate: number | null = null;
+          if (mateMatch) {
+            mate = parseInt(mateMatch[1], 10);
+            cp = mate > 0 ? 10000 : -10000;
+          } else if (cpMatch) {
+            cp = parseInt(cpMatch[1], 10);
+          }
+
+          if (pvMatch?.[1]) {
+            lines.set(idx, { cp, mate, pvUci: pvMatch[1].trim().split(/\s+/) });
+          }
+        } else if (line.startsWith('bestmove ')) {
+          w.removeEventListener('message', onMsg);
+          w.postMessage('setoption name MultiPV value 1');
+
+          const sideToMove = fen.split(' ')[1];
+          const flip = sideToMove === 'b' ? -1 : 1;
+
+          const sorted = Array.from(lines.entries())
+            .sort((a, b) => a[0] - b[0])
+            .map(([, val]) => ({
+              cp: val.cp * flip,
+              mate: val.mate !== null ? val.mate * flip : null,
+              moveUci: val.pvUci[0] ?? '',
+              pvUci: val.pvUci,
+            }))
+            .filter((item) => item.moveUci.length >= 4);
+
+          resolve(sorted);
+        }
+      };
+
+      w.addEventListener('message', onMsg);
+      w.postMessage(`setoption name Skill Level value 20`);
+      w.postMessage(`setoption name MultiPV value ${multiPv}`);
+      w.postMessage(`position fen ${fen}`);
+      w.postMessage(`go depth ${depth}`);
+    });
+  }
+
+  public async getBotMove(fen: string, skillLevel: number, depth: number): Promise<string> {
+    await this.ensureWorker();
+    const w = this.worker!;
+
+    return new Promise<string>((resolve) => {
+      const onMsg = (e: MessageEvent) => {
+        const line = typeof e.data === 'string' ? e.data : String(e.data ?? '');
+        if (line.startsWith('bestmove ')) {
+          w.removeEventListener('message', onMsg);
+          w.postMessage('setoption name Skill Level value 20');
+          const parts = line.split(/\s+/);
+          resolve(parts[1] && parts[1] !== '(none)' ? parts[1] : '');
+        }
+      };
+
+      w.addEventListener('message', onMsg);
+      w.postMessage('setoption name MultiPV value 1');
+      w.postMessage(`setoption name Skill Level value ${skillLevel}`);
+      w.postMessage(`position fen ${fen}`);
+      w.postMessage(`go depth ${depth}`);
+    });
+  }
+
   public terminate(): void {
     this.worker?.terminate();
     this.worker = null;

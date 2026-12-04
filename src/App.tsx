@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import {
+  BookOpen,
   ChevronFirst,
   ChevronLast,
   ChevronLeft,
@@ -10,18 +11,28 @@ import {
   FlipVertical2,
   FolderOpen,
   Search,
+  Swords,
   Zap,
 } from 'lucide-react';
-import type { AnalyzedMove, ChessComGame, PieceColor } from './types/chess';
+import type { AnalyzedMove, ChessComGame, EvalScore, PieceColor } from './types/chess';
 import { fetchChessComGames, SAMPLE_GAMES } from './services/chessComApi';
 import {
   analyzeGameWithStockfish,
   computeGameSummary,
+  cpToWhiteWinPct,
   parsePgnMoves,
+  stockfishClient,
 } from './services/stockfishEngine';
+import { createMistakeQuiz } from './services/sparringCoach';
 import { type BoardArrow, ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
 import { CoachPanel, type LinePreviewState, type RetryState } from './components/CoachPanel';
+import {
+  BOT_LEVELS,
+  type BotLevel,
+  PlayCoachPanel,
+  type SparringQuizProgress,
+} from './components/PlayCoachPanel';
 import { GamePickerModal } from './components/GamePickerModal';
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
@@ -60,6 +71,18 @@ function replayUciSteps(startFen: string, uciMoves: string[], count: number) {
   return { fen: chess.fen(), lastMove };
 }
 
+function getGameOverMessage(chess: Chess): string | null {
+  if (chess.isCheckmate()) {
+    const winner = chess.turn() === 'w' ? 'Black' : 'White';
+    return `Checkmate! ${winner} wins the game.`;
+  }
+  if (chess.isStalemate()) return 'Draw by stalemate.';
+  if (chess.isThreefoldRepetition()) return 'Draw by threefold repetition.';
+  if (chess.isInsufficientMaterial()) return 'Draw by insufficient material.';
+  if (chess.isDraw()) return 'Game drawn.';
+  return null;
+}
+
 const INITIAL_RETRY: RetryState = {
   active: false,
   targetPly: 0,
@@ -69,6 +92,9 @@ const INITIAL_RETRY: RetryState = {
 };
 
 export function App() {
+  const [appMode, setAppMode] = useState<'review' | 'play'>('review');
+
+  // --- REVIEW MODE STATE ---
   const [usernameInput, setUsernameInput] = useState('');
   const [loadedUsername, setLoadedUsername] = useState('');
   const [chessComGames, setChessComGames] = useState<ChessComGame[]>([]);
@@ -91,6 +117,21 @@ export function App() {
 
   const abortRef = useRef<AbortController | null>(null);
 
+  // --- PLAY VS COACH STATE ---
+  const [playUserColor, setPlayUserColor] = useState<PieceColor>('w');
+  const [botLevel, setBotLevel] = useState<BotLevel>(BOT_LEVELS[1]); // Club ~1400
+  const [playFen, setPlayFen] = useState<string>(new Chess().fen());
+  const [playHistory, setPlayHistory] = useState<string[]>([]);
+  const [playFenStack, setPlayFenStack] = useState<string[]>([new Chess().fen()]);
+  const [playLastMove, setPlayLastMove] = useState<{ from: string; to: string } | null>(null);
+  const [playEval, setPlayEval] = useState<EvalScore | null>({ cp: 15, mate: null, whiteWinPct: 51 });
+  const [playThinking, setPlayThinking] = useState(false);
+  const [playStatus, setPlayStatus] = useState('Your turn! Make a move on the board.');
+  const [playGameOver, setPlayGameOver] = useState<string | null>(null);
+  const [mistakesCaught, setMistakesCaught] = useState(0);
+  const [quizProgress, setQuizProgress] = useState<SparringQuizProgress | null>(null);
+  const playSessionRef = useRef(0);
+
   const parsedGame = useMemo(() => {
     try {
       return parsePgnMoves(activeGame.pgn);
@@ -101,8 +142,14 @@ export function App() {
 
   const summary = useMemo(() => computeGameSummary(analyzedMoves), [analyzedMoves]);
 
-  // Run Stockfish 19 analysis whenever activeGame or depth changes
+  // Run Stockfish 19 analysis in Review mode whenever activeGame or depth changes
   useEffect(() => {
+    if (appMode !== 'review') {
+      abortRef.current?.abort();
+      setIsAnalyzing(false);
+      return;
+    }
+
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
@@ -138,11 +185,248 @@ export function App() {
     return () => {
       controller.abort();
     };
-  }, [activeGame, parsedGame, analysisDepth]);
+  }, [appMode, activeGame, parsedGame, analysisDepth]);
 
+  // --- PLAY VS COACH LOGIC ---
+  const triggerBotReply = useCallback(
+    async (fenForBot: string, sessionId: number, level: BotLevel) => {
+      const check = new Chess(fenForBot);
+      const over = getGameOverMessage(check);
+      if (over) {
+        setPlayGameOver(over);
+        setPlayThinking(false);
+        return;
+      }
+
+      setPlayThinking(true);
+      setPlayStatus(`Coach (${level.label}) is thinking…`);
+
+      try {
+        const botUci = await stockfishClient.getBotMove(fenForBot, level.skillLevel, level.depth);
+        if (playSessionRef.current !== sessionId) return;
+        if (!botUci || botUci.length < 4) {
+          setPlayThinking(false);
+          return;
+        }
+
+        const nextChess = new Chess(fenForBot);
+        const moved = nextChess.move({
+          from: botUci.slice(0, 2) as Square,
+          to: botUci.slice(2, 4) as Square,
+          promotion: botUci.length === 5 ? botUci[4] : 'q',
+        });
+
+        if (!moved) {
+          setPlayThinking(false);
+          return;
+        }
+
+        const nextFen = nextChess.fen();
+        setPlayFen(nextFen);
+        setPlayHistory((prev) => [...prev, moved.san]);
+        setPlayFenStack((prev) => [...prev, nextFen]);
+        setPlayLastMove({ from: moved.from, to: moved.to });
+
+        const afterOver = getGameOverMessage(nextChess);
+        if (afterOver) {
+          setPlayGameOver(afterOver);
+        } else {
+          setPlayStatus(`Coach played ${moved.san}. Your turn!`);
+        }
+
+        // Quick eval update for the eval bar
+        const ev = await stockfishClient.evaluateFen(nextFen, 8);
+        if (playSessionRef.current === sessionId) {
+          setPlayEval({
+            cp: ev.cp,
+            mate: ev.mate,
+            whiteWinPct: cpToWhiteWinPct(ev.cp, ev.mate),
+          });
+        }
+      } catch (err) {
+        console.error('Bot move error:', err);
+      } finally {
+        if (playSessionRef.current === sessionId) {
+          setPlayThinking(false);
+        }
+      }
+    },
+    []
+  );
+
+  const startNewPlayGame = useCallback(
+    (color: PieceColor = playUserColor, level: BotLevel = botLevel) => {
+      playSessionRef.current += 1;
+      const sessionId = playSessionRef.current;
+      stockfishClient.stop();
+
+      const fresh = new Chess();
+      const startFen = fresh.fen();
+      setPlayUserColor(color);
+      setOrientation(color);
+      setPlayFen(startFen);
+      setPlayHistory([]);
+      setPlayFenStack([startFen]);
+      setPlayLastMove(null);
+      setPlayEval({ cp: 15, mate: null, whiteWinPct: 51 });
+      setPlayGameOver(null);
+      setMistakesCaught(0);
+      setQuizProgress(null);
+
+      if (color === 'b') {
+        setPlayStatus('Coach is playing White’s opening move…');
+        triggerBotReply(startFen, sessionId, level);
+      } else {
+        setPlayThinking(false);
+        setPlayStatus('Your turn! Play any opening move on the board.');
+      }
+    },
+    [playUserColor, botLevel, triggerBotReply]
+  );
+
+  const handlePlayUserMove = async (from: string, to: string) => {
+    if (playThinking || playGameOver || quizProgress) return;
+    const fenBefore = playFen;
+    const chess = new Chess(fenBefore);
+    if (chess.turn() !== playUserColor) return;
+
+    let moved;
+    try {
+      moved = chess.move({ from: from as Square, to: to as Square, promotion: 'q' });
+    } catch {
+      return;
+    }
+    if (!moved) return;
+
+    const fenAfter = chess.fen();
+    const playedUci = `${moved.from}${moved.to}${moved.promotion ?? ''}`;
+    const moveNumber = Math.floor(playHistory.length / 2) + 1;
+    const sessionId = playSessionRef.current;
+
+    // Show user's move immediately while Coach checks it
+    setPlayFen(fenAfter);
+    setPlayLastMove({ from: moved.from, to: moved.to });
+    setPlayThinking(true);
+    setPlayStatus(`Checking ${moved.san}…`);
+
+    try {
+      const multiPvBefore = await stockfishClient.evaluateMultiPv(fenBefore, 10, 3);
+      if (playSessionRef.current !== sessionId) return;
+
+      const afterChess = new Chess(fenAfter);
+      const evalAfterRaw = afterChess.isCheckmate()
+        ? {
+            cp: (afterChess.turn() === 'w' ? -1 : 1) * 10000,
+            mate: 0,
+            bestMoveUci: '',
+            pvUci: [],
+          }
+        : afterChess.isDraw()
+          ? { cp: 0, mate: null, bestMoveUci: '', pvUci: [] }
+          : await stockfishClient.evaluateFen(fenAfter, 10);
+
+      if (playSessionRef.current !== sessionId) return;
+
+      const quiz = createMistakeQuiz({
+        fenBefore,
+        fenAfterMistake: fenAfter,
+        playedSan: moved.san,
+        playedUci,
+        userColor: playUserColor,
+        moveNumber,
+        multiPvBefore,
+        evalAfterRaw,
+      });
+
+      if (quiz) {
+        // KEY MISTAKE! Stop and take back to fenBefore, then quiz the user!
+        setPlayFen(fenBefore);
+        setPlayLastMove(null);
+        setPlayEval(quiz.evalBefore);
+        setPlayThinking(false);
+        setMistakesCaught((c) => c + 1);
+        setQuizProgress({
+          quiz,
+          selectedWhyId: null,
+          whySolved: false,
+          selectedMoveId: null,
+          moveSolved: false,
+        });
+        return;
+      }
+
+      // Good / Best move — commit to history and let Coach reply
+      setPlayHistory((prev) => [...prev, moved.san]);
+      setPlayFenStack((prev) => [...prev, fenAfter]);
+      setPlayEval({
+        cp: evalAfterRaw.cp,
+        mate: evalAfterRaw.mate,
+        whiteWinPct: cpToWhiteWinPct(evalAfterRaw.cp, evalAfterRaw.mate),
+      });
+
+      const over = getGameOverMessage(afterChess);
+      if (over) {
+        setPlayGameOver(over);
+        setPlayThinking(false);
+        return;
+      }
+
+      await triggerBotReply(fenAfter, sessionId, botLevel);
+    } catch (err) {
+      console.error('Sparring check error:', err);
+      if (playSessionRef.current === sessionId) {
+        setPlayThinking(false);
+        setPlayStatus('Your turn!');
+      }
+    }
+  };
+
+  const commitSparringMoveAndContinue = async (uci: string) => {
+    if (!quizProgress) return;
+    const { fenBefore } = quizProgress.quiz;
+    const chess = new Chess(fenBefore);
+    let moved;
+    try {
+      moved = chess.move({
+        from: uci.slice(0, 2) as Square,
+        to: uci.slice(2, 4) as Square,
+        promotion: uci.length === 5 ? uci[4] : 'q',
+      });
+    } catch {
+      return;
+    }
+    if (!moved) return;
+
+    const nextFen = chess.fen();
+    const sessionId = playSessionRef.current;
+    setQuizProgress(null);
+    setPlayFen(nextFen);
+    setPlayHistory((prev) => [...prev, moved.san]);
+    setPlayFenStack((prev) => [...prev, nextFen]);
+    setPlayLastMove({ from: moved.from, to: moved.to });
+
+    await triggerBotReply(nextFen, sessionId, botLevel);
+  };
+
+  const handlePlayUndo = () => {
+    if (playThinking || quizProgress || playFenStack.length <= 1) return;
+    // Undo back to the user's previous turn (2 plies if bot replied, else 1 ply)
+    const stepsBack = playFenStack.length >= 3 ? 2 : 1;
+    const nextStack = playFenStack.slice(0, playFenStack.length - stepsBack);
+    const nextHistory = playHistory.slice(0, playHistory.length - stepsBack);
+    setPlayFenStack(nextStack);
+    setPlayHistory(nextHistory);
+    setPlayFen(nextStack[nextStack.length - 1]);
+    setPlayLastMove(null);
+    setPlayGameOver(null);
+    setPlayStatus('Took back the last turn. Your move!');
+  };
+
+  // --- REVIEW MODE HANDLERS ---
   const handleSearchUsername = useCallback(async (rawName: string) => {
     const clean = rawName.trim();
     if (!clean) return;
+    setAppMode('review');
     setUsernameInput(clean);
     setLoadedUsername(clean);
     setGamesLoading(true);
@@ -176,7 +460,6 @@ export function App() {
     [parsedGame.moves.length]
   );
 
-  // Critical moments list (for quick jump button)
   const criticalPlies = useMemo(() => {
     const filtered = analyzedMoves.filter(
       (m) => m.isCritical && (!activeGame.userColor || m.color === activeGame.userColor)
@@ -191,9 +474,9 @@ export function App() {
     handleSelectPly(next);
   }, [criticalPlies, currentPly, handleSelectPly]);
 
-  // Keyboard navigation
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (appMode !== 'review') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowLeft') {
@@ -214,7 +497,7 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [currentPly, handleSelectPly, parsedGame.moves.length]);
+  }, [appMode, currentPly, handleSelectPly, parsedGame.moves.length]);
 
   const currentMove = currentPly > 0 ? analyzedMoves[currentPly - 1] ?? null : null;
 
@@ -226,8 +509,7 @@ export function App() {
     return replayUciSteps(currentMove.fenAfter, currentMove.refutationPvUci, linePreview.step);
   }, [linePreview, currentMove]);
 
-  // Determine FEN displayed on the board
-  const displayedFen = useMemo(() => {
+  const reviewDisplayedFen = useMemo(() => {
     if (previewReplay) return previewReplay.fen;
     if (retryState.active && currentMove) {
       return retryState.status === 'solved'
@@ -237,7 +519,7 @@ export function App() {
     return parsedGame.fens[currentPly] ?? parsedGame.fens[0];
   }, [previewReplay, retryState, currentMove, parsedGame.fens, currentPly]);
 
-  const displayedEval = useMemo(() => {
+  const reviewDisplayedEval = useMemo(() => {
     if (linePreview && currentMove) {
       return linePreview.mode === 'best' ? currentMove.evalBefore : currentMove.evalAfter;
     }
@@ -247,8 +529,7 @@ export function App() {
     return null;
   }, [linePreview, retryState.active, currentMove, analyzedMoves]);
 
-  // Coaching arrows on the board
-  const boardArrows = useMemo<BoardArrow[]>(() => {
+  const reviewArrows = useMemo<BoardArrow[]>(() => {
     if (!currentMove) return [];
     if (previewReplay && previewReplay.lastMove) {
       return [
@@ -288,28 +569,35 @@ export function App() {
     return arrows;
   }, [currentMove, previewReplay, linePreview?.mode, retryState]);
 
-  const boardBadge = useMemo(() => {
-    if (!currentMove || retryState.active || linePreview) return null;
-    return { square: currentMove.to, classification: currentMove.classification };
-  }, [currentMove, retryState.active, linePreview]);
-
-  const lastMoveHighlight = useMemo(() => {
-    if (previewReplay) return previewReplay.lastMove;
-    if (retryState.active) {
-      if (retryState.status === 'solved' && currentMove && currentMove.bestMoveUci.length >= 4) {
-        return {
-          from: currentMove.bestMoveUci.slice(0, 2),
-          to: currentMove.bestMoveUci.slice(2, 4),
-        };
+  const playArrows = useMemo<BoardArrow[]>(() => {
+    if (!quizProgress) return [];
+    const { quiz, moveSolved, selectedMoveId } = quizProgress;
+    const arrows: BoardArrow[] = [
+      {
+        from: quiz.playedUci.slice(0, 2),
+        to: quiz.playedUci.slice(2, 4),
+        color: '#be2e2e',
+      },
+    ];
+    if (moveSolved && quiz.bestMoveUci.length >= 4) {
+      arrows.push({
+        from: quiz.bestMoveUci.slice(0, 2),
+        to: quiz.bestMoveUci.slice(2, 4),
+        color: '#257a55',
+      });
+    } else if (selectedMoveId) {
+      const picked = quiz.moveOptions.find((o) => o.id === selectedMoveId);
+      if (picked && picked.uci.length >= 4) {
+        arrows.push({
+          from: picked.uci.slice(0, 2),
+          to: picked.uci.slice(2, 4),
+          color: picked.isCorrect ? '#257a55' : '#c98a1a',
+        });
       }
-      return null;
     }
-    if (currentPly === 0) return null;
-    const raw = parsedGame.moves[currentPly - 1];
-    return raw ? { from: raw.from, to: raw.to } : null;
-  }, [previewReplay, retryState, currentMove, currentPly, parsedGame.moves]);
+    return arrows;
+  }, [quizProgress]);
 
-  // Handle user attempt during Retry This Moment
   const handleRetryMove = (from: string, to: string) => {
     if (!retryState.active || !currentMove) return;
     const sim = new Chess(currentMove.fenBefore);
@@ -339,17 +627,72 @@ export function App() {
     }
   };
 
+  // Unified board values for Review vs Play mode
+  const displayedFen = appMode === 'play' ? playFen : reviewDisplayedFen;
+  const displayedEval = appMode === 'play' ? playEval : reviewDisplayedEval;
+  const boardArrows = appMode === 'play' ? playArrows : reviewArrows;
+  const boardBadge =
+    appMode === 'review' && currentMove && !retryState.active && !linePreview
+      ? { square: currentMove.to, classification: currentMove.classification }
+      : null;
+
+  const lastMoveHighlight = useMemo(() => {
+    if (appMode === 'play') return playLastMove;
+    if (previewReplay) return previewReplay.lastMove;
+    if (retryState.active) {
+      if (retryState.status === 'solved' && currentMove && currentMove.bestMoveUci.length >= 4) {
+        return {
+          from: currentMove.bestMoveUci.slice(0, 2),
+          to: currentMove.bestMoveUci.slice(2, 4),
+        };
+      }
+      return null;
+    }
+    if (currentPly === 0) return null;
+    const raw = parsedGame.moves[currentPly - 1];
+    return raw ? { from: raw.from, to: raw.to } : null;
+  }, [appMode, playLastMove, previewReplay, retryState, currentMove, currentPly, parsedGame.moves]);
+
   const materialDiff = useMemo(() => computeMaterialDiff(displayedFen), [displayedFen]);
 
-  const topPlayer = orientation === 'w' ? activeGame.black : activeGame.white;
-  const bottomPlayer = orientation === 'w' ? activeGame.white : activeGame.black;
+  const topPlayer =
+    appMode === 'play'
+      ? orientation === playUserColor
+        ? { username: `Stockfish Coach (${botLevel.label})`, rating: null }
+        : { username: 'You', rating: null }
+      : orientation === 'w'
+        ? activeGame.black
+        : activeGame.white;
+
+  const bottomPlayer =
+    appMode === 'play'
+      ? orientation === playUserColor
+        ? { username: 'You', rating: null }
+        : { username: `Stockfish Coach (${botLevel.label})`, rating: null }
+      : orientation === 'w'
+        ? activeGame.white
+        : activeGame.black;
+
   const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor: PieceColor = orientation;
+  const topIsUser =
+    appMode === 'play' ? topColor === playUserColor : activeGame.userColor === topColor;
+  const bottomIsUser =
+    appMode === 'play' ? bottomColor === playUserColor : activeGame.userColor === bottomColor;
 
   const hintSquare =
-    retryState.active && retryState.showHint && currentMove && currentMove.bestMoveUci.length >= 2
+    appMode === 'review' &&
+    retryState.active &&
+    retryState.showHint &&
+    currentMove &&
+    currentMove.bestMoveUci.length >= 2
       ? currentMove.bestMoveUci.slice(0, 2)
       : null;
+
+  const isBoardInteractive =
+    appMode === 'play'
+      ? !playThinking && !playGameOver && !quizProgress
+      : retryState.active && retryState.status !== 'solved';
 
   return (
     <div className="app-shell">
@@ -366,84 +709,89 @@ export function App() {
               </div>
             </div>
 
-            <div className="header-actions mobile-only-actions">
-              {chessComGames.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-compact"
-                  onClick={() => {
-                    setModalTab('chesscom');
-                    setModalOpen(true);
-                  }}
-                >
-                  <FolderOpen size={14} />
-                  <span>{chessComGames.length}</span>
-                </button>
-              )}
+            <div className="mode-switcher" role="tablist" aria-label="App mode">
               <button
+                id="mode-review-btn"
                 type="button"
-                className="btn btn-secondary btn-compact"
+                role="tab"
+                aria-selected={appMode === 'review'}
+                className={`mode-tab ${appMode === 'review' ? 'active' : ''}`}
+                onClick={() => setAppMode('review')}
+              >
+                <BookOpen size={14} />
+                <span>Review</span>
+              </button>
+              <button
+                id="mode-play-btn"
+                type="button"
+                role="tab"
+                aria-selected={appMode === 'play'}
+                className={`mode-tab ${appMode === 'play' ? 'active' : ''}`}
                 onClick={() => {
-                  setModalTab('pgn');
-                  setModalOpen(true);
+                  setAppMode('play');
+                  setOrientation(playUserColor);
                 }}
               >
-                <FileText size={14} />
-                <span>PGN</span>
+                <Swords size={14} />
+                <span>Play Coach</span>
               </button>
             </div>
           </div>
 
-          <div className="search-cluster">
-            <form className="username-form" onSubmit={handleFormSubmit}>
-              <Search size={15} color="var(--text-muted)" style={{ marginRight: 8, flexShrink: 0 }} />
-              <input
-                id="chesscom-username-input"
-                className="username-input"
-                type="text"
-                placeholder="Chess.com username…"
-                value={usernameInput}
-                onChange={(e) => setUsernameInput(e.target.value)}
-                aria-label="Chess.com username"
-              />
-              <button
-                id="fetch-games-btn"
-                type="submit"
-                className="btn btn-primary"
-                disabled={gamesLoading || !usernameInput.trim()}
-              >
-                {gamesLoading ? 'Loading…' : 'Get Games'}
-              </button>
-            </form>
-          </div>
+          {appMode === 'review' && (
+            <>
+              <div className="search-cluster">
+                <form className="username-form" onSubmit={handleFormSubmit}>
+                  <Search size={15} color="var(--text-muted)" style={{ marginRight: 8, flexShrink: 0 }} />
+                  <input
+                    id="chesscom-username-input"
+                    className="username-input"
+                    type="text"
+                    placeholder="Chess.com username…"
+                    value={usernameInput}
+                    onChange={(e) => setUsernameInput(e.target.value)}
+                    aria-label="Chess.com username"
+                  />
+                  <button
+                    id="fetch-games-btn"
+                    type="submit"
+                    className="btn btn-primary"
+                    disabled={gamesLoading || !usernameInput.trim()}
+                  >
+                    {gamesLoading ? 'Loading…' : 'Get Games'}
+                  </button>
+                </form>
+              </div>
 
-          <div className="header-actions desktop-only-actions">
-            {chessComGames.length > 0 && (
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => {
-                  setModalTab('chesscom');
-                  setModalOpen(true);
-                }}
-              >
-                <FolderOpen size={15} />
-                Games ({chessComGames.length})
-              </button>
-            )}
-            <button
-              id="open-pgn-modal-btn"
-              type="button"
-              className="btn btn-secondary"
-              onClick={() => {
-                setModalTab('pgn');
-                setModalOpen(true);
-              }}
-            >
-              <FileText size={15} />
-              PGN / Samples
-            </button>
-          </div>
+              <div className="header-actions">
+                {chessComGames.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-compact"
+                    onClick={() => {
+                      setModalTab('chesscom');
+                      setModalOpen(true);
+                    }}
+                  >
+                    <FolderOpen size={14} />
+                    Games ({chessComGames.length})
+                  </button>
+                )}
+                <button
+                  id="open-pgn-modal-btn"
+                  type="button"
+                  className="btn btn-secondary btn-compact"
+                  onClick={() => {
+                    setModalTab('pgn');
+                    setModalOpen(true);
+                  }}
+                >
+                  <FileText size={14} />
+                  PGN / Samples
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
@@ -456,7 +804,7 @@ export function App() {
               <span className={`player-color-dot ${topColor === 'w' ? 'white' : 'black'}`} />
               <span className="player-name">{topPlayer.username}</span>
               {topPlayer.rating && <span className="player-rating">({topPlayer.rating})</span>}
-              {activeGame.userColor === topColor && <span className="player-badge you">You</span>}
+              {topIsUser && <span className="player-badge you">You</span>}
             </div>
             <div className="player-meta-right">
               {((topColor === 'w' && materialDiff > 0) || (topColor === 'b' && materialDiff < 0)) && (
@@ -473,9 +821,9 @@ export function App() {
               lastMove={lastMoveHighlight}
               arrows={boardArrows}
               badge={boardBadge}
-              interactive={retryState.active && retryState.status !== 'solved'}
+              interactive={isBoardInteractive}
               hintSquare={hintSquare}
-              onUserMove={handleRetryMove}
+              onUserMove={appMode === 'play' ? handlePlayUserMove : handleRetryMove}
             />
           </div>
 
@@ -487,9 +835,7 @@ export function App() {
               {bottomPlayer.rating && (
                 <span className="player-rating">({bottomPlayer.rating})</span>
               )}
-              {activeGame.userColor === bottomColor && (
-                <span className="player-badge you">You</span>
-              )}
+              {bottomIsUser && <span className="player-badge you">You</span>}
             </div>
             <div className="player-meta-right">
               {((bottomColor === 'w' && materialDiff > 0) ||
@@ -499,119 +845,189 @@ export function App() {
             </div>
           </div>
 
-          {/* Transport Bar */}
-          <div className="transport-bar">
-            <div className="transport-group">
+          {/* Transport Bar (Review Mode) or Quick Flip Bar (Play Mode) */}
+          {appMode === 'review' ? (
+            <div className="transport-bar">
+              <div className="transport-group">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => handleSelectPly(0)}
+                  disabled={currentPly === 0}
+                  title="Start of game (Home)"
+                  aria-label="Start of game"
+                >
+                  <ChevronFirst size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => handleSelectPly(currentPly - 1)}
+                  disabled={currentPly === 0}
+                  title="Previous move (Left Arrow)"
+                  aria-label="Previous move"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => handleSelectPly(currentPly + 1)}
+                  disabled={currentPly >= parsedGame.moves.length}
+                  title="Next move (Right Arrow)"
+                  aria-label="Next move"
+                >
+                  <ChevronRight size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => handleSelectPly(parsedGame.moves.length)}
+                  disabled={currentPly >= parsedGame.moves.length}
+                  title="End of game (End)"
+                  aria-label="End of game"
+                >
+                  <ChevronLast size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+                  title="Flip board (F)"
+                  aria-label="Flip board"
+                >
+                  <FlipVertical2 size={16} />
+                </button>
+              </div>
+
               <button
+                id="next-critical-btn"
                 type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => handleSelectPly(0)}
-                disabled={currentPly === 0}
-                title="Start of game (Home)"
-                aria-label="Start of game"
+                className="btn btn-primary next-critical-btn"
+                onClick={jumpToNextCritical}
+                disabled={criticalPlies.length === 0}
               >
-                <ChevronFirst size={18} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => handleSelectPly(currentPly - 1)}
-                disabled={currentPly === 0}
-                title="Previous move (Left Arrow)"
-                aria-label="Previous move"
-              >
-                <ChevronLeft size={18} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => handleSelectPly(currentPly + 1)}
-                disabled={currentPly >= parsedGame.moves.length}
-                title="Next move (Right Arrow)"
-                aria-label="Next move"
-              >
-                <ChevronRight size={18} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => handleSelectPly(parsedGame.moves.length)}
-                disabled={currentPly >= parsedGame.moves.length}
-                title="End of game (End)"
-                aria-label="End of game"
-              >
-                <ChevronLast size={18} />
-              </button>
-              <button
-                type="button"
-                className="btn btn-ghost btn-icon"
-                onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-                title="Flip board (F)"
-                aria-label="Flip board"
-              >
-                <FlipVertical2 size={16} />
+                <Zap size={14} />
+                Next Critical Moment
               </button>
             </div>
-
-            <button
-              id="next-critical-btn"
-              type="button"
-              className="btn btn-primary next-critical-btn"
-              onClick={jumpToNextCritical}
-              disabled={criticalPlies.length === 0}
-            >
-              <Zap size={14} />
-              Next Critical Moment
-            </button>
-          </div>
+          ) : (
+            <div className="transport-bar">
+              <span style={{ fontSize: 12.5, color: 'var(--text-secondary)', paddingLeft: 6 }}>
+                {quizProgress
+                  ? 'Paused for coaching quiz'
+                  : playThinking
+                    ? 'Coach is thinking…'
+                    : playGameOver ?? 'Tap or drag a piece to play'}
+              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-compact"
+                onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+              >
+                <FlipVertical2 size={15} />
+                Flip
+              </button>
+            </div>
+          )}
         </section>
 
-        {/* Right: Coaching & Analysis Panel */}
-        <CoachPanel
-          game={activeGame}
-          moves={analyzedMoves}
-          summary={summary}
-          currentPly={currentPly}
-          isAnalyzing={isAnalyzing}
-          progress={progress}
-          analysisDepth={analysisDepth}
-          onChangeDepth={setAnalysisDepth}
-          onSelectPly={handleSelectPly}
-          retryState={retryState}
-          onStartRetry={(ply) => {
-            setCurrentPly(ply);
-            setLinePreview(null);
-            setRetryState({
-              active: true,
-              targetPly: ply,
-              status: 'prompt',
-              lastAttemptSan: null,
-              showHint: false,
-            });
-          }}
-          onExitRetry={() => setRetryState(INITIAL_RETRY)}
-          onToggleHint={() => setRetryState((prev) => ({ ...prev, showHint: !prev.showHint }))}
-          onRevealBestMove={() =>
-            setRetryState((prev) => ({ ...prev, status: 'solved', showHint: false }))
-          }
-          linePreview={linePreview}
-          onStartLinePreview={(mode) => {
-            setRetryState(INITIAL_RETRY);
-            setLinePreview({ mode, step: 1 });
-          }}
-          onStepLinePreview={(delta) => {
-            setLinePreview((prev) => {
-              if (!prev || !currentMove) return prev;
-              const maxLen =
-                prev.mode === 'best'
-                  ? currentMove.bestPvSan.length
-                  : currentMove.refutationPvSan.length;
-              const nextStep = Math.max(1, Math.min(maxLen, prev.step + delta));
-              return { ...prev, step: nextStep };
-            });
-          }}
-          onExitLinePreview={() => setLinePreview(null)}
-        />
+        {/* Right: Review CoachPanel OR PlayCoachPanel */}
+        {appMode === 'review' ? (
+          <CoachPanel
+            game={activeGame}
+            moves={analyzedMoves}
+            summary={summary}
+            currentPly={currentPly}
+            isAnalyzing={isAnalyzing}
+            progress={progress}
+            analysisDepth={analysisDepth}
+            onChangeDepth={setAnalysisDepth}
+            onSelectPly={handleSelectPly}
+            retryState={retryState}
+            onStartRetry={(ply) => {
+              setCurrentPly(ply);
+              setLinePreview(null);
+              setRetryState({
+                active: true,
+                targetPly: ply,
+                status: 'prompt',
+                lastAttemptSan: null,
+                showHint: false,
+              });
+            }}
+            onExitRetry={() => setRetryState(INITIAL_RETRY)}
+            onToggleHint={() => setRetryState((prev) => ({ ...prev, showHint: !prev.showHint }))}
+            onRevealBestMove={() =>
+              setRetryState((prev) => ({ ...prev, status: 'solved', showHint: false }))
+            }
+            linePreview={linePreview}
+            onStartLinePreview={(mode) => {
+              setRetryState(INITIAL_RETRY);
+              setLinePreview({ mode, step: 1 });
+            }}
+            onStepLinePreview={(delta) => {
+              setLinePreview((prev) => {
+                if (!prev || !currentMove) return prev;
+                const maxLen =
+                  prev.mode === 'best'
+                    ? currentMove.bestPvSan.length
+                    : currentMove.refutationPvSan.length;
+                const nextStep = Math.max(1, Math.min(maxLen, prev.step + delta));
+                return { ...prev, step: nextStep };
+              });
+            }}
+            onExitLinePreview={() => setLinePreview(null)}
+          />
+        ) : (
+          <PlayCoachPanel
+            userColor={playUserColor}
+            botLevel={botLevel}
+            onChangeUserColor={(c) => startNewPlayGame(c, botLevel)}
+            onChangeBotLevel={(lvl) => setBotLevel(lvl)}
+            onNewGame={() => startNewPlayGame(playUserColor, botLevel)}
+            onUndo={handlePlayUndo}
+            canUndo={playFenStack.length > 1}
+            isThinking={playThinking}
+            statusMessage={playStatus}
+            gameOverText={playGameOver}
+            mistakesCaught={mistakesCaught}
+            moveHistory={playHistory}
+            quizProgress={quizProgress}
+            onSelectWhy={(optId) => {
+              setQuizProgress((prev) => {
+                if (!prev) return prev;
+                const opt = prev.quiz.whyOptions.find((o) => o.id === optId);
+                return {
+                  ...prev,
+                  selectedWhyId: optId,
+                  whySolved: prev.whySolved || Boolean(opt?.isCorrect),
+                };
+              });
+            }}
+            onSelectMoveOption={(optId) => {
+              setQuizProgress((prev) => {
+                if (!prev) return prev;
+                const opt = prev.quiz.moveOptions.find((o) => o.id === optId);
+                return {
+                  ...prev,
+                  selectedMoveId: optId,
+                  moveSolved: prev.moveSolved || Boolean(opt?.isCorrect),
+                };
+              });
+            }}
+            onPlayBetterMove={() => {
+              if (quizProgress) {
+                commitSparringMoveAndContinue(quizProgress.quiz.bestMoveUci);
+              }
+            }}
+            onKeepOriginalMove={() => {
+              if (quizProgress) {
+                commitSparringMoveAndContinue(quizProgress.quiz.playedUci);
+              }
+            }}
+          />
+        )}
       </main>
 
       <GamePickerModal
@@ -622,7 +1038,10 @@ export function App() {
         loading={gamesLoading}
         error={gamesError}
         onClose={() => setModalOpen(false)}
-        onSelectGame={(g) => setActiveGame(g)}
+        onSelectGame={(g) => {
+          setAppMode('review');
+          setActiveGame(g);
+        }}
         onSearchUsername={handleSearchUsername}
       />
     </div>
