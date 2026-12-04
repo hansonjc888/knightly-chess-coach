@@ -1,0 +1,481 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Compass,
+  Eye,
+  Lightbulb,
+  RotateCcw,
+  Sparkles,
+  Target,
+} from 'lucide-react';
+import type {
+  AnalyzedMove,
+  ChessComGame,
+  GameSummary,
+  MoveClassification,
+} from '../types/chess';
+import { formatEval } from '../services/coachExplainer';
+import { EvalGraph } from './EvalGraph';
+
+export interface RetryState {
+  active: boolean;
+  targetPly: number;
+  status: 'prompt' | 'wrong' | 'solved';
+  lastAttemptSan: string | null;
+  showHint: boolean;
+}
+
+interface CoachPanelProps {
+  game: ChessComGame;
+  moves: AnalyzedMove[];
+  summary: GameSummary;
+  currentPly: number;
+  isAnalyzing: boolean;
+  progress: { completed: number; total: number };
+  analysisDepth: number;
+  onChangeDepth: (depth: number) => void;
+  onSelectPly: (ply: number) => void;
+  retryState: RetryState;
+  onStartRetry: (ply: number) => void;
+  onExitRetry: () => void;
+  onToggleHint: () => void;
+  onRevealBestMove: () => void;
+}
+
+const CLS_LABELS: Record<MoveClassification, { label: string; symbol: string; color: string; bg: string }> = {
+  best: { label: 'Best Move', symbol: '★', color: 'var(--cls-best)', bg: 'var(--cls-best-bg)' },
+  good: { label: 'Good', symbol: '✓', color: 'var(--cls-good)', bg: 'var(--cls-good-bg)' },
+  inaccuracy: { label: 'Inaccuracy', symbol: '?!', color: 'var(--cls-inaccuracy)', bg: 'var(--cls-inaccuracy-bg)' },
+  mistake: { label: 'Mistake', symbol: '?', color: 'var(--cls-mistake)', bg: 'var(--cls-mistake-bg)' },
+  blunder: { label: 'Blunder', symbol: '??', color: 'var(--cls-blunder)', bg: 'var(--cls-blunder-bg)' },
+  missed_win: { label: 'Missed Win', symbol: '!', color: 'var(--cls-missed)', bg: 'var(--cls-missed-bg)' },
+};
+
+export const CoachPanel: React.FC<CoachPanelProps> = ({
+  game,
+  moves,
+  summary,
+  currentPly,
+  isAnalyzing,
+  progress,
+  analysisDepth,
+  onChangeDepth,
+  onSelectPly,
+  retryState,
+  onStartRetry,
+  onExitRetry,
+  onToggleHint,
+  onRevealBestMove,
+}) => {
+  const [listTab, setListTab] = useState<'moments' | 'moves'>('moments');
+  const [onlyMyMoments, setOnlyMyMoments] = useState<boolean>(true);
+
+  const currentMove = currentPly > 0 ? moves[currentPly - 1] ?? null : null;
+
+  const criticalMoments = useMemo(() => {
+    const allCritical = moves.filter((m) => m.isCritical);
+    if (onlyMyMoments && game.userColor) {
+      return allCritical.filter((m) => m.color === game.userColor);
+    }
+    return allCritical;
+  }, [moves, onlyMyMoments, game.userColor]);
+
+  const movePairs = useMemo(() => {
+    const pairs: { moveNumber: number; white?: AnalyzedMove; black?: AnalyzedMove }[] = [];
+    for (const m of moves) {
+      let row = pairs[pairs.length - 1];
+      if (!row || row.moveNumber !== m.moveNumber) {
+        row = { moveNumber: m.moveNumber };
+        pairs.push(row);
+      }
+      if (m.color === 'w') row.white = m;
+      else row.black = m;
+    }
+    return pairs;
+  }, [moves]);
+
+  const pct = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
+
+  return (
+    <div className="coach-column">
+      {/* Main Analysis Card */}
+      <section className="panel-card" aria-label="Game analysis and coaching">
+        <div className="panel-header">
+          <div style={{ minWidth: 0 }}>
+            <h2 className="panel-title" style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {game.openingName}
+            </h2>
+          </div>
+
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 12,
+              color: 'var(--text-muted)',
+              flexShrink: 0,
+            }}
+          >
+            Depth
+            <select
+              value={analysisDepth}
+              onChange={(e) => onChangeDepth(Number(e.target.value))}
+              style={{
+                border: '1px solid var(--border-strong)',
+                borderRadius: 6,
+                padding: '3px 6px',
+                background: 'var(--bg-surface)',
+                color: 'var(--text-primary)',
+                fontSize: 12,
+                fontWeight: 600,
+              }}
+            >
+              <option value={10}>10 (Fast)</option>
+              <option value={12}>12 (Balanced)</option>
+              <option value={14}>14 (Deep)</option>
+            </select>
+          </label>
+        </div>
+
+        {/* Live Stockfish Progress */}
+        {isAnalyzing && (
+          <div className="progress-strip">
+            <div className="progress-row">
+              <span>Stockfish 19 analyzing position {progress.completed} of {progress.total}…</span>
+              <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 600 }}>{pct}%</span>
+            </div>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${pct}%` }} />
+            </div>
+          </div>
+        )}
+
+        {/* Accuracy Summary */}
+        <div className="summary-grid">
+          {(['w', 'b'] as const).map((color) => {
+            const player = color === 'w' ? game.white : game.black;
+            const acc = color === 'w' ? summary.whiteAccuracy : summary.blackAccuracy;
+            const c = summary.counts[color];
+            const isUser = game.userColor === color;
+
+            return (
+              <div key={color} className="accuracy-box">
+                <div className="accuracy-label">
+                  <span className={`player-color-dot ${color === 'w' ? 'white' : 'black'}`} />
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {player.username}
+                  </span>
+                  {isUser && <span className="player-badge you">You</span>}
+                </div>
+                <div className="accuracy-value">
+                  {moves.length > 0 ? `${acc.toFixed(1)}%` : '—'}
+                </div>
+                <div className="mistake-pills">
+                  {c.blunder > 0 && (
+                    <span
+                      className="mini-pill"
+                      style={{ background: 'var(--cls-blunder-bg)', color: 'var(--cls-blunder)' }}
+                      title="Blunders"
+                    >
+                      {c.blunder} ??
+                    </span>
+                  )}
+                  {c.mistake > 0 && (
+                    <span
+                      className="mini-pill"
+                      style={{ background: 'var(--cls-mistake-bg)', color: 'var(--cls-mistake)' }}
+                      title="Mistakes"
+                    >
+                      {c.mistake} ?
+                    </span>
+                  )}
+                  {c.missed_win > 0 && (
+                    <span
+                      className="mini-pill"
+                      style={{ background: 'var(--cls-missed-bg)', color: 'var(--cls-missed)' }}
+                      title="Missed Wins"
+                    >
+                      {c.missed_win} !
+                    </span>
+                  )}
+                  {c.inaccuracy > 0 && (
+                    <span
+                      className="mini-pill"
+                      style={{ background: 'var(--cls-inaccuracy-bg)', color: 'var(--cls-inaccuracy)' }}
+                      title="Inaccuracies"
+                    >
+                      {c.inaccuracy} ?!
+                    </span>
+                  )}
+                  {moves.length > 0 &&
+                    c.blunder === 0 &&
+                    c.mistake === 0 &&
+                    c.missed_win === 0 &&
+                    c.inaccuracy === 0 && (
+                      <span
+                        className="mini-pill"
+                        style={{ background: 'var(--cls-best-bg)', color: 'var(--cls-best)' }}
+                      >
+                        Clean game
+                      </span>
+                    )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Interactive Eval Graph */}
+        <EvalGraph moves={moves} currentPly={currentPly} onSelectPly={onSelectPly} />
+
+        {/* Coaching Card for Current Move */}
+        <div className="coach-card">
+          {retryState.active && currentMove ? (
+            <div
+              className={`retry-banner ${
+                retryState.status === 'wrong'
+                  ? 'wrong'
+                  : retryState.status === 'solved'
+                    ? 'solved'
+                    : ''
+              }`}
+            >
+              <div className="retry-title">
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {retryState.status === 'solved' ? (
+                    <>
+                      <CheckCircle2 size={16} color="var(--cls-best)" />
+                      Great find!
+                    </>
+                  ) : retryState.status === 'wrong' ? (
+                    <>
+                      <AlertTriangle size={16} color="var(--cls-blunder)" />
+                      Not quite — {retryState.lastAttemptSan} wasn’t the best move
+                    </>
+                  ) : (
+                    <>
+                      <Target size={16} color="var(--accent)" />
+                      Retry Move {currentMove.moveNumber}: Find a better move than {currentMove.san}
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost"
+                  style={{ padding: '2px 8px', fontSize: 12 }}
+                  onClick={onExitRetry}
+                >
+                  Exit
+                </button>
+              </div>
+              <p className="coach-body" style={{ fontSize: 13 }}>
+                {retryState.status === 'solved'
+                  ? `You found ${currentMove.bestMoveSan}! ${currentMove.coaching.takeaway}`
+                  : 'Click or drag a piece on the board to play a stronger continuation.'}
+              </p>
+              {retryState.status !== 'solved' && (
+                <div className="coach-actions">
+                  <button type="button" className="btn btn-secondary" onClick={onToggleHint}>
+                    <Lightbulb size={14} />
+                    {retryState.showHint ? 'Hint Shown' : 'Hint (Piece)'}
+                  </button>
+                  <button type="button" className="btn btn-ghost" onClick={onRevealBestMove}>
+                    <Eye size={14} />
+                    Show Best Move
+                  </button>
+                </div>
+              )}
+            </div>
+          ) : currentMove ? (
+            <>
+              <div className="coach-move-head">
+                <span className={`cls-tag ${currentMove.classification}`}>
+                  <span>{CLS_LABELS[currentMove.classification].symbol}</span>
+                  <span>
+                    {currentMove.moveNumber}
+                    {currentMove.color === 'w' ? '. ' : '... '}
+                    {currentMove.san} — {CLS_LABELS[currentMove.classification].label}
+                  </span>
+                </span>
+                <span className="eval-delta">
+                  {formatEval(currentMove.evalBefore)} → {formatEval(currentMove.evalAfter)}
+                </span>
+              </div>
+
+              <h3 className="coach-headline">{currentMove.coaching.headline}</h3>
+              <p className="coach-body">{currentMove.coaching.body}</p>
+
+              {currentMove.bestMoveSan && currentMove.classification !== 'best' && (
+                <div className="pv-strip">
+                  <span className="pv-label">Best: {currentMove.bestMoveSan}</span>
+                  {currentMove.bestPvSan.length > 1 && (
+                    <span className="pv-moves">
+                      ({currentMove.bestPvSan.slice(0, 5).join(' ')})
+                    </span>
+                  )}
+                </div>
+              )}
+
+              <div className="coach-takeaway">
+                <Compass size={16} style={{ flexShrink: 0, marginTop: 2, color: 'var(--accent)' }} />
+                <span>{currentMove.coaching.takeaway}</span>
+              </div>
+
+              {currentMove.isCritical && (
+                <div className="coach-actions">
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    id="retry-moment-btn"
+                    onClick={() => onStartRetry(currentMove.ply)}
+                  >
+                    <RotateCcw size={14} />
+                    Retry This Moment
+                  </button>
+                </div>
+              )}
+            </>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent)', fontWeight: 600, fontSize: 13 }}>
+                <Sparkles size={15} />
+                Ready to Review
+              </div>
+              <p className="coach-body">
+                {criticalMoments.length > 0
+                  ? `Stockfish found ${criticalMoments.length} critical moment${criticalMoments.length === 1 ? '' : 's'} to study. Click any moment below or press the Next Critical Moment button under the board.`
+                  : isAnalyzing
+                    ? 'Stockfish 19 is scanning each move to pinpoint blunders, mistakes, and missed wins…'
+                    : 'Step through the moves with the arrow keys (← / →) or click any point on the evaluation timeline.'}
+              </p>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Key Moments / All Moves Card */}
+      <section className="panel-card" aria-label="Critical moments and move list">
+        <div className="tabs-bar">
+          <button
+            type="button"
+            className={`tab-btn ${listTab === 'moments' ? 'active' : ''}`}
+            onClick={() => setListTab('moments')}
+          >
+            Key Moments
+            <span className="tab-count">{criticalMoments.length}</span>
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${listTab === 'moves' ? 'active' : ''}`}
+            onClick={() => setListTab('moves')}
+          >
+            All Moves
+            <span className="tab-count">{moves.length}</span>
+          </button>
+        </div>
+
+        {listTab === 'moments' ? (
+          <>
+            {game.userColor && (
+              <div className="moments-filter">
+                <span>
+                  Showing {onlyMyMoments ? 'your critical moments' : 'both players'}
+                </span>
+                <button
+                  type="button"
+                  className="chip-btn"
+                  onClick={() => setOnlyMyMoments((v) => !v)}
+                >
+                  {onlyMyMoments ? 'Show Both Sides' : 'Only My Moves'}
+                </button>
+              </div>
+            )}
+
+            <div className="scroll-list">
+              {criticalMoments.length === 0 ? (
+                <div className="empty-state">
+                  {isAnalyzing
+                    ? 'Scanning for critical moments…'
+                    : 'No major blunders or mistakes detected for this filter.'}
+                </div>
+              ) : (
+                criticalMoments.map((m) => {
+                  const meta = CLS_LABELS[m.classification];
+                  return (
+                    <button
+                      key={m.ply}
+                      type="button"
+                      className={`moment-item ${currentPly === m.ply ? 'active' : ''}`}
+                      onClick={() => onSelectPly(m.ply)}
+                    >
+                      <div className="moment-left">
+                        <span
+                          className="moment-symbol"
+                          style={{ background: meta.bg, color: meta.color }}
+                        >
+                          {meta.symbol}
+                        </span>
+                        <div className="moment-text">
+                          <div className="moment-move-line">
+                            <span>
+                              {m.moveNumber}
+                              {m.color === 'w' ? '.' : '...'} {m.san}
+                            </span>
+                            <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text-muted)' }}>
+                              Best: {m.bestMoveSan}
+                            </span>
+                          </div>
+                          <div className="moment-sub">{m.coaching.headline}</div>
+                        </div>
+                      </div>
+                      <span className="eval-delta" style={{ flexShrink: 0 }}>
+                        {formatEval(m.evalAfter)}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </>
+        ) : (
+          <div className="scroll-list">
+            {movePairs.length === 0 ? (
+              <div className="empty-state">Waiting for moves…</div>
+            ) : (
+              <div className="move-table">
+                {movePairs.map((pair) => (
+                  <div key={pair.moveNumber} className="move-row">
+                    <span className="move-num">{pair.moveNumber}.</span>
+                    {[pair.white, pair.black].map((m, idx) =>
+                      m ? (
+                        <button
+                          key={m.ply}
+                          type="button"
+                          className={`move-cell ${currentPly === m.ply ? 'active' : ''}`}
+                          onClick={() => onSelectPly(m.ply)}
+                        >
+                          <span>{m.san}</span>
+                          {m.classification !== 'good' && m.classification !== 'best' && (
+                            <span
+                              className="move-cls-dot"
+                              style={{ background: CLS_LABELS[m.classification].color }}
+                              title={CLS_LABELS[m.classification].label}
+                            />
+                          )}
+                        </button>
+                      ) : (
+                        <span key={`empty-${idx}`} className="move-cell" />
+                      )
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};
