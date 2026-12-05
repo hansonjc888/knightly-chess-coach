@@ -421,6 +421,7 @@ export async function analyzeGameWithStockfish(
         playedUci: move.uci,
         bestMoveSan,
         bestMoveUci: beforeRaw.bestMoveUci,
+        bestPvUci,
         bestPvSan,
         refutationPvUci,
         refutationPvSan,

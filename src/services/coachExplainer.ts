@@ -16,6 +16,15 @@ const PIECE_NAMES: Record<string, string> = {
   k: 'king',
 };
 
+const PIECE_CAPS: Record<string, string> = {
+  p: 'Pawn',
+  n: 'Knight',
+  b: 'Bishop',
+  r: 'Rook',
+  q: 'Queen',
+  k: 'King',
+};
+
 const PIECE_VALUES: Record<string, number> = {
   p: 1,
   n: 3,
@@ -66,31 +75,66 @@ function getHangingPieces(chess: Chess, defenderColor: PieceColor): { square: Sq
   return hanging;
 }
 
+interface SimulatedLineOutcome {
+  endChess: Chess;
+  movesPlayed: {
+    san: string;
+    from: Square;
+    to: Square;
+    piece: string;
+    captured?: string;
+    color: PieceColor;
+    inCheck: boolean;
+    isCheckmate: boolean;
+  }[];
+}
+
+function simulateUciLine(startFen: string, uciMoves: string[], maxPlies = 5): SimulatedLineOutcome {
+  const chess = new Chess(startFen);
+  const movesPlayed: SimulatedLineOutcome['movesPlayed'] = [];
+
+  for (const uci of uciMoves.slice(0, maxPlies)) {
+    if (!uci || uci.length < 4) break;
+    try {
+      const m = chess.move({
+        from: uci.slice(0, 2) as Square,
+        to: uci.slice(2, 4) as Square,
+        promotion: uci.length === 5 ? uci[4] : undefined,
+      });
+      if (!m) break;
+      movesPlayed.push({
+        san: m.san,
+        from: m.from,
+        to: m.to,
+        piece: m.piece,
+        captured: m.captured,
+        color: m.color,
+        inCheck: chess.inCheck(),
+        isCheckmate: chess.isCheckmate(),
+      });
+    } catch {
+      break;
+    }
+  }
+
+  return { endChess: chess, movesPlayed };
+}
+
 function inspectMove(fen: string, uci: string) {
   if (!uci || uci.length < 4) return null;
-  const chess = new Chess(fen);
-  const from = uci.slice(0, 2) as Square;
-  const to = uci.slice(2, 4) as Square;
-  const promotion = uci.length === 5 ? uci[4] : undefined;
-  try {
-    const move = chess.move({ from, to, promotion });
-    if (!move) return null;
-    return {
-      move,
-      inCheck: chess.inCheck(),
-      isCheckmate: chess.isCheckmate(),
-      fenAfter: chess.fen(),
-    };
-  } catch {
-    return null;
-  }
+  const sim = simulateUciLine(fen, [uci], 1);
+  if (sim.movesPlayed.length === 0) return null;
+  return {
+    move: sim.movesPlayed[0],
+    endChess: sim.endChess,
+  };
 }
 
 function detectForkOnMove(fenBefore: string, moveUci: string): string[] {
   const res = inspectMove(fenBefore, moveUci);
   if (!res) return [];
 
-  const chess = new Chess(res.fenAfter);
+  const chess = res.endChess;
   const moved = res.move;
   const to = moved.to;
   const moverColor = moved.color;
@@ -114,86 +158,260 @@ function detectForkOnMove(fenBefore: string, moveUci: string): string[] {
   return targets;
 }
 
-function describeBestMoveIdea(
-  fenBefore: string,
-  bestMoveUci: string,
-  bestMoveSan: string,
-  bestPvSan: string[],
-  sideName: string
-): string {
+/**
+ * Translates Stockfish's refutation PV (after the user's mistake) into plain, intuitive human English
+ * explaining HOW the mistake actually ends on the board.
+ */
+function summarizeMistakeEnding(params: {
+  fenBefore: string;
+  fenAfter: string;
+  moverColor: PieceColor;
+  oppName: string;
+  refutationPvUci: string[];
+  refutationPvSan: string[];
+  evalAfter: EvalScore;
+}): { shortOutcome: string; detailedNarrative: string } {
+  const { fenBefore, fenAfter, moverColor, oppName, refutationPvUci, refutationPvSan, evalAfter } =
+    params;
+  const oppColor: PieceColor = moverColor === 'w' ? 'b' : 'w';
+  const sign = moverColor === 'w' ? 1 : -1;
+
+  // Check if opponent has forced mate
+  if (evalAfter.mate !== null && evalAfter.mate * sign < 0) {
+    const mateIn = Math.abs(evalAfter.mate);
+    const seq = refutationPvSan.slice(0, 4).join(' ');
+    return {
+      shortOutcome:
+        mateIn === 1
+          ? `getting checkmated on the spot by ${refutationPvSan[0] ?? 'the next move'}`
+          : `walking straight into a forced checkmate in ${mateIn} (${seq})`,
+      detailedNarrative: `Wait a second — look at your king! ${oppName} has ${
+        refutationPvSan[0] ? `${refutationPvSan[0]}` : 'a forcing attack'
+      }${seq ? ` (${seq})` : ''}, and there is no way out of the mating net.`,
+    };
+  }
+
+  if (refutationPvUci.length === 0) {
+    return {
+      shortOutcome: `handing ${oppName} full control of the position`,
+      detailedNarrative: `${oppName} seizes the initiative immediately while your pieces lose coordination.`,
+    };
+  }
+
+  const startChess = new Chess(fenBefore);
+  const afterMistakeChess = new Chess(fenAfter);
+  const sim = simulateUciLine(fenAfter, refutationPvUci, 4);
+  const firstReply = sim.movesPlayed[0];
+  const seqText = refutationPvSan.slice(0, 3).join(' → ');
+
+  // Net material change from BEFORE our mistake to the end of Stockfish's 4-ply punishment
+  const myNetBefore = countMaterial(startChess, moverColor) - countMaterial(startChess, oppColor);
+  const myNetEnd = countMaterial(sim.endChess, moverColor) - countMaterial(sim.endChess, oppColor);
+  const pointsLost = myNetBefore - myNetEnd;
+
+  // Check what the opponent's very first reply does!
+  if (firstReply) {
+    if (firstReply.isCheckmate) {
+      return {
+        shortOutcome: `immediate checkmate after ${firstReply.san}!`,
+        detailedNarrative: `Boom — ${firstReply.san} is checkmate on the spot! Lights out.`,
+      };
+    }
+
+    const oppFork = detectForkOnMove(fenAfter, refutationPvUci[0]);
+    if (oppFork.length >= 2) {
+      return {
+        shortOutcome: `${oppName} playing ${firstReply.san}, forking your ${oppFork[0]} and ${oppFork[1]}`,
+        detailedNarrative: `The second you play that, BAM — ${firstReply.san}! ${oppName} hits your ${oppFork[0]} and ${oppFork[1]} at the exact same time (${seqText}). Something is dropping.`,
+      };
+    }
+
+    if (firstReply.captured && firstReply.inCheck) {
+      const victim = PIECE_NAMES[firstReply.captured];
+      return {
+        shortOutcome: `${oppName} snapping off your ${victim} WITH CHECK (${firstReply.san}!)`,
+        detailedNarrative: `And boom — ${firstReply.san}! ${oppName} takes your ${victim} on ${firstReply.to} with check, so you don't even get time to breathe (${seqText}).`,
+      };
+    }
+
+    if (firstReply.captured && (PIECE_VALUES[firstReply.captured] ?? 1) >= 3 && pointsLost >= 2) {
+      const victim = PIECE_NAMES[firstReply.captured];
+      return {
+        shortOutcome: `losing your ${victim} on ${firstReply.to} for free to ${firstReply.san}`,
+        detailedNarrative: `That leaves your ${victim} on ${firstReply.to} completely hanging! ${oppName} just plays ${firstReply.san} — thank you very much — and pockets ${pointsLost >= 5 ? 'massive material' : `a clean ${victim}`} (${seqText}).`,
+      };
+    }
+
+    if (firstReply.inCheck) {
+      return {
+        shortOutcome: `${oppName} crashing in with ${firstReply.san} and ${
+          pointsLost >= 2 ? `winning ${pointsLost} points of material` : 'ripping open your king'
+        }`,
+        detailedNarrative: `Look at ${firstReply.san}! Checking your king with tempo forces you onto the back foot, continuing ${seqText}.`,
+      };
+    }
+  }
+
+  // Check if material drops on the 2nd/3rd move of the punishment (e.g. trapped piece, pin, tactic)
+  const bigCaptureLater = sim.movesPlayed.find(
+    (m) => m.color === oppColor && m.captured && (PIECE_VALUES[m.captured] ?? 0) >= 3
+  );
+  if (pointsLost >= 3 && bigCaptureLater && bigCaptureLater.captured) {
+    const victim = PIECE_NAMES[bigCaptureLater.captured];
+    return {
+      shortOutcome: `losing your ${victim} after the tactical sequence ${seqText}`,
+      detailedNarrative: `At first glance it looks safe, right? Nope! Follow Stockfish’s punishment: ${seqText} — and at the end of the smoke, your ${victim} on ${bigCaptureLater.to} falls and you’re down ${pointsLost} points of material.`,
+    };
+  }
+
+  if (pointsLost >= 1) {
+    return {
+      shortOutcome: `dropping ${pointsLost === 1 ? 'a clean pawn' : `${pointsLost} points of material`} after ${seqText}`,
+      detailedNarrative: `After ${seqText}, ${oppName} comes out ahead in material and takes over the board.`,
+    };
+  }
+
+  // Positional collapse (king stuck in center, passive pieces)
+  const myKingExposed =
+    !afterMistakeChess.fen().includes(' - ') &&
+    firstReply &&
+    CENTER_SQUARES.has(firstReply.to);
+
+  if (myKingExposed) {
+    return {
+      shortOutcome: `${oppName} blowing open the center with ${firstReply.san} while your king is still stuck in the middle`,
+      detailedNarrative: `Your king hasn't even castled yet, and ${oppName} immediately punishes you with ${seqText}, seizing central files straight at your king.`,
+    };
+  }
+
+  return {
+    shortOutcome: `${oppName} taking complete control of the board with ${seqText}`,
+    detailedNarrative: `That hands the initiative straight over to ${oppName}. After ${seqText}, their pieces swarm into active squares while yours are stuck defending.`,
+  };
+}
+
+/**
+ * Translates Stockfish's best PV (from fenBefore) into intuitive human coaching
+ * explaining WHY the engine move works and what plan it sets up.
+ */
+function summarizeBestPlan(params: {
+  fenBefore: string;
+  bestMoveUci: string;
+  bestMoveSan: string;
+  bestPvUci: string[];
+  bestPvSan: string[];
+  moverColor: PieceColor;
+}): { shortBetter: string; detailedWhy: string } {
+  const { fenBefore, bestMoveUci, bestMoveSan, bestPvUci, bestPvSan, moverColor } = params;
+  const oppColor: PieceColor = moverColor === 'w' ? 'b' : 'w';
+
   const bestInfo = inspectMove(fenBefore, bestMoveUci);
-  const lineText = bestPvSan.length > 1 ? ` (${bestPvSan.slice(0, 4).join(' ')})` : '';
+  const simBest = simulateUciLine(fenBefore, bestPvUci, 4);
+  const pvText = bestPvSan.slice(0, 4).join(' → ');
+
   if (!bestInfo) {
-    return `${bestMoveSan} keeps ${sideName} in a much stronger position${lineText}.`;
+    return {
+      shortBetter: `${bestMoveSan} to keep your position rock solid`,
+      detailedWhy: `${bestMoveSan} keeps all your pieces coordinated and denies your opponent any free targets.`,
+    };
   }
 
   const m = bestInfo.move;
   const pName = PIECE_NAMES[m.piece];
+  const pCap = PIECE_CAPS[m.piece];
   const forkTargets = detectForkOnMove(fenBefore, bestMoveUci);
 
-  if (bestInfo.isCheckmate) {
-    return `${bestMoveSan} delivers immediate checkmate!`;
+  // 1. Immediate checkmate!
+  if (m.isCheckmate) {
+    return {
+      shortBetter: `${bestMoveSan} — checkmate on the spot!`,
+      detailedWhy: `You literally had ${bestMoveSan} — BOOM, checkmate! Game over, shake hands, collect the rating points.`,
+    };
   }
+
+  // 2. Check if best move is a Rook/Queen sacrifice or "THE ROOOOOOK" style forcing tactic!
+  const destAttackers = bestInfo.endChess.attackers(m.to, oppColor);
+  const destDefenders = bestInfo.endChess.attackers(m.to, moverColor);
+  const startChess = new Chess(fenBefore);
+  const netBefore = countMaterial(startChess, moverColor) - countMaterial(startChess, oppColor);
+  const netAfterPv =
+    countMaterial(simBest.endChess, moverColor) - countMaterial(simBest.endChess, oppColor);
+
+  if (
+    (m.piece === 'r' || m.piece === 'n' || m.piece === 'b') &&
+    destAttackers.length > destDefenders.length &&
+    (netAfterPv > netBefore || simBest.movesPlayed.some((x) => x.isCheckmate))
+  ) {
+    const shout = m.piece === 'r' ? 'THE ROOOOOOK!!' : `A brilliant ${pName} sacrifice!`;
+    return {
+      shortBetter: `${bestMoveSan}!! sacrificing the ${pName} to unleash ${pvText}`,
+      detailedWhy: `${shout} ${bestMoveSan} looks like it hangs a ${pName}, right? Nope — if they take it, follow the sequence: ${pvText}, and you crash through decisively!`,
+    };
+  }
+
+  // 3. Double attack / Fork
   if (forkTargets.length >= 2) {
-    return `${bestMoveSan} creates a double attack against the ${forkTargets[0]} and ${forkTargets[1]}${lineText}.`;
+    return {
+      shortBetter: `${bestMoveSan}, hitting the ${forkTargets[0]} and ${forkTargets[1]} at the same time`,
+      detailedWhy: `${bestMoveSan} is a nasty double attack! Your ${pName} lands on ${m.to} and simultaneously targets the ${forkTargets[0]} and ${forkTargets[1]} (${pvText}). They can't save both!`,
+    };
   }
+
+  // 4. Rescuing a piece that was attacked on its starting square
+  const wasAttackedBefore = startChess.attackers(m.from, oppColor).length > 0;
+  if (wasAttackedBefore && m.piece !== 'p' && !m.captured) {
+    return {
+      shortBetter: `${bestMoveSan} to pull your attacked ${pName} off ${m.from} to safety`,
+      detailedWhy: `Danger levels! Your ${pName} on ${m.from} was under fire. Simply playing ${bestMoveSan} steps it to safety on ${m.to} while keeping active control (${pvText}).`,
+    };
+  }
+
+  // 5. Castling
   if (m.san === 'O-O' || m.san === 'O-O-O') {
-    return `Castling (${bestMoveSan}) gets your king out of the center and activates the rook${lineText}.`;
+    return {
+      shortBetter: `${bestMoveSan} to tuck your king to safety and activate your rook`,
+      detailedWhy: `Just castle! ${bestMoveSan} gets your king out of the dangerous center in one move and brings your rook straight into the game (${pvText}). Never leave your king in the kitchen when tactics are flying.`,
+    };
   }
-  if (m.captured && bestInfo.inCheck) {
-    return `${bestMoveSan} wins the ${PIECE_NAMES[m.captured]} with check, keeping the initiative so the opponent cannot counterattack${lineText}.`;
+
+  // 6. Capture with check
+  if (m.captured && m.inCheck) {
+    const capName = PIECE_NAMES[m.captured];
+    return {
+      shortBetter: `${bestMoveSan}, snapping off the ${capName} WITH CHECK`,
+      detailedWhy: `${bestMoveSan} wins the ${capName} on ${m.to} with check! Because it's check, your opponent has zero time to counterattack while you keep full control (${pvText}).`,
+    };
   }
+
+  // 7. Clean winning capture
   if (m.captured) {
-    return `${bestMoveSan} cleanly captures the ${PIECE_NAMES[m.captured]} on ${m.to}${lineText}.`;
+    const capName = PIECE_NAMES[m.captured];
+    return {
+      shortBetter: `${bestMoveSan}, cleanly winning the ${capName} on ${m.to}`,
+      detailedWhy: `${bestMoveSan} simply takes the ${capName} on ${m.to}! Always scan all captures first — Stockfish follows up with ${pvText} and keeps a clean edge.`,
+    };
   }
-  if (bestInfo.inCheck) {
-    return `${bestMoveSan} gives a forcing check that disrupts the opponent's coordination${lineText}.`;
+
+  // 8. Forcing check
+  if (m.inCheck) {
+    return {
+      shortBetter: `${bestMoveSan}, throwing in an immediate check to seize the initiative`,
+      detailedWhy: `${bestMoveSan} checks the enemy king right away, forcing them onto the defensive and setting up ${pvText}.`,
+    };
   }
+
+  // 9. Centralization / active development
   if (CENTER_SQUARES.has(m.to) && (m.piece === 'p' || m.piece === 'n' || m.piece === 'b')) {
-    return `${bestMoveSan} places the ${pName} on an active central square (${m.to}), controlling key lines${lineText}.`;
+    return {
+      shortBetter: `${bestMoveSan}, planting your ${pName} on the strong central ${m.to} square`,
+      detailedWhy: `${pCap} to ${m.to} (${bestMoveSan}) claims key central territory, shuts down your opponent's counterplay, and continues smoothly with ${pvText}.`,
+    };
   }
 
-  // Check if best move rescues a piece that was attacked
-  const beforeChess = new Chess(fenBefore);
-  const oppColor: PieceColor = m.color === 'w' ? 'b' : 'w';
-  const attackersBefore = beforeChess.attackers(m.from, oppColor);
-  if (attackersBefore.length > 0 && m.piece !== 'p') {
-    return `${bestMoveSan} moves your attacked ${pName} off ${m.from} to safety on ${m.to}${lineText}.`;
-  }
-
-  return `${bestMoveSan} improves piece coordination and keeps control of the position${lineText}.`;
-}
-
-function describeRefutation(
-  fenAfter: string,
-  refutationPvUci: string[],
-  refutationPvSan: string[],
-  oppName: string
-): string | null {
-  if (refutationPvUci.length === 0 || refutationPvSan.length === 0) return null;
-  const firstUci = refutationPvUci[0];
-  const firstSan = refutationPvSan[0];
-  const info = inspectMove(fenAfter, firstUci);
-  const seq = refutationPvSan.slice(0, 3).join(' ');
-
-  if (!info) return `${oppName} can punish with ${seq}.`;
-  if (info.isCheckmate) {
-    return `${oppName} punishes immediately with ${firstSan} (checkmate).`;
-  }
-  if (info.move.captured && info.inCheck) {
-    return `${oppName} hits back with ${firstSan} — capturing your ${PIECE_NAMES[info.move.captured]} with check (${seq}).`;
-  }
-  if (info.move.captured) {
-    return `${oppName} punishes with ${firstSan}, winning your ${PIECE_NAMES[info.move.captured]} on ${info.move.to} (${seq}).`;
-  }
-  if (info.inCheck) {
-    return `${oppName} seizes the initiative with the check ${firstSan} (${seq}).`;
-  }
-  const oppFork = detectForkOnMove(fenAfter, firstUci);
-  if (oppFork.length >= 2) {
-    return `${oppName} replies with ${firstSan}, forking your ${oppFork[0]} and ${oppFork[1]}.`;
-  }
-  return `${oppName} takes over with ${seq}.`;
+  return {
+    shortBetter: `${bestMoveSan}, coordinating your pieces with ${pvText}`,
+    detailedWhy: `Instead of rushing, ${bestMoveSan} improves your worst-placed piece, keeps everything defended, and sets up the clean plan ${pvText}.`,
+  };
 }
 
 export function generateCoachingExplanation(params: {
@@ -203,6 +421,7 @@ export function generateCoachingExplanation(params: {
   playedUci: string;
   bestMoveSan: string;
   bestMoveUci: string;
+  bestPvUci?: string[];
   bestPvSan: string[];
   refutationPvUci: string[];
   refutationPvSan: string[];
@@ -220,6 +439,7 @@ export function generateCoachingExplanation(params: {
     playedUci,
     bestMoveSan,
     bestMoveUci,
+    bestPvUci = bestMoveUci ? [bestMoveUci] : [],
     bestPvSan,
     refutationPvUci,
     refutationPvSan,
@@ -231,95 +451,135 @@ export function generateCoachingExplanation(params: {
     classification,
   } = params;
 
-  const sideName = color === 'w' ? 'White' : 'Black';
   const oppName = color === 'w' ? 'Black' : 'White';
   const moveLabel = color === 'w' ? `${moveNumber}. ${playedSan}` : `${moveNumber}... ${playedSan}`;
   const bestLabel = bestMoveSan || bestMoveUci;
 
-  // Positive / neutral moves
+  // 1. TOP ENGINE MOVE — Gotham "100% Accuracy" energy!
   if (classification === 'best') {
     const info = inspectMove(fenBefore, playedUci);
-    let whatWentWrong = `${moveLabel} matches Stockfish's top choice (${formatEval(evalAfter)}).`;
     let concept = 'Top Engine Move';
-    if (info?.isCheckmate) {
+    let headline = `Top Engine Choice: ${playedSan}!`;
+    let levyCallout = `100% Stockfish approved! ${moveLabel} is the exact top move on the board (${formatEval(evalAfter)}).`;
+    let whatWentWrong = `Zero complaints here — ${moveLabel} keeps maximum pressure and gives ${oppName} nothing.`;
+
+    if (info?.move.isCheckmate) {
       concept = 'Checkmate';
-      whatWentWrong = `Clinical finish — ${moveLabel} delivers checkmate.`;
+      headline = `BOOM! ${playedSan} — Checkmate!`;
+      levyCallout = `LIGHTS OUT!! ${moveLabel} ends the game on the spot!`;
+      whatWentWrong = `Clinical finish. You spotted the mating net and closed the door completely.`;
     } else if (info?.move.captured) {
+      const cap = PIECE_NAMES[info.move.captured];
       concept = 'Accurate Capture';
-      whatWentWrong = `${moveLabel} captures the ${PIECE_NAMES[info.move.captured]} cleanly and keeps the best evaluation (${formatEval(evalAfter)}).`;
+      headline = `Cleanly snapping off the ${cap}: ${playedSan}!`;
+      levyCallout = `Thank you very much! ${moveLabel} grabs the ${cap} and matches Stockfish's #1 move (${formatEval(evalAfter)}).`;
+      whatWentWrong = `Accurate calculation — you took the material without allowing any counter-tricks.`;
     } else if (info?.move.san === 'O-O' || info?.move.san === 'O-O-O') {
       concept = 'King Safety';
-      whatWentWrong = `${moveLabel} tucks your king to safety and brings the rook into play.`;
+      headline = `Smart & Safe: ${playedSan}`;
+      levyCallout = `Tuck the king away, bring the rook to the party! ${moveLabel} is textbook chess.`;
+      whatWentWrong = `Your king is safe and your rook is ready to enter the central files.`;
     }
+
     return {
       concept,
       weaknessId: mapConceptToWeakness(concept),
-      headline: `Strongest move: ${playedSan}`,
+      headline,
+      levyCallout,
       whatWentWrong,
-      whyBestWorks: 'No stronger continuation was available in this position.',
-      takeaway: 'Great judgment — this was the most accurate move on the board.',
+      whyBestWorks: 'You already found the strongest move in the position!',
+      takeaway: 'Keep stacking accurate moves like this — you’re playing like an engine.',
       checklist: [],
       tags: [concept],
     };
   }
 
+  // 2. GOOD MOVE
   if (classification === 'good') {
+    const betterSummary = bestLabel
+      ? summarizeBestPlan({
+          fenBefore,
+          bestMoveUci,
+          bestMoveSan: bestLabel,
+          bestPvUci,
+          bestPvSan,
+          moverColor: color,
+        })
+      : null;
+
     return {
       concept: 'Solid Move',
       weaknessId: 'calculation_endgame',
-      headline: `Solid choice: ${playedSan}`,
-      whatWentWrong: `${moveLabel} keeps the position stable (${formatEval(evalAfter)}).`,
-      whyBestWorks:
+      headline: `Solid & Playable: ${playedSan}`,
+      levyCallout:
         bestLabel && bestLabel !== playedSan
-          ? describeBestMoveIdea(fenBefore, bestMoveUci, bestLabel, bestPvSan, sideName)
-          : 'Keeps solid piece coordination.',
-      takeaway: 'Playable and safe — no major downside here.',
+          ? `${moveLabel} is totally fine (${formatEval(evalAfter)}), though Stockfish slightly preferred ${betterSummary?.shortBetter ?? bestLabel}.`
+          : `${moveLabel} keeps everything solid and under control (${formatEval(evalAfter)}).`,
+      whatWentWrong: `Nothing dramatic went wrong — ${moveLabel} is a healthy human move that keeps your structure intact.`,
+      whyBestWorks: betterSummary?.detailedWhy ?? 'Maintains solid piece coordination.',
+      takeaway: 'Solid move! Compare it with the engine’s nuance if you want to squeeze extra pressure.',
       checklist: [],
       tags: ['Playable'],
     };
   }
 
-  // Critical / suboptimal moves: build a rich, concrete lesson
+  // 3. MISTAKES, BLUNDERS, MISSED WINS, INACCURACIES — Levy-style intuitive storytelling!
+  const ending = summarizeMistakeEnding({
+    fenBefore,
+    fenAfter,
+    moverColor: color,
+    oppName,
+    refutationPvUci,
+    refutationPvSan,
+    evalAfter,
+  });
+
+  const better = summarizeBestPlan({
+    fenBefore,
+    bestMoveUci,
+    bestMoveSan: bestLabel,
+    bestPvUci,
+    bestPvSan,
+    moverColor: color,
+  });
+
+  // Core user-requested formula in Levy's punchy voice:
+  // "This mistake ends with XXXXX, and it's much better to play XXXXX!"
+  const opener =
+    classification === 'blunder'
+      ? `Oh no, not ${playedSan}!!`
+      : classification === 'missed_win'
+        ? `You had them on the ropes!`
+        : classification === 'mistake'
+          ? `Hold the phone on ${playedSan}!`
+          : `Careful with ${playedSan} —`;
+
+  const levyCallout = `${opener} This move ends with ${ending.shortOutcome} — it’s much better to play ${better.shortBetter}!`;
+
   const sign = color === 'w' ? 1 : -1;
   const hadMateForMe = evalBefore.mate !== null && evalBefore.mate * sign > 0;
   const nowMateAgainstMe = evalAfter.mate !== null && evalAfter.mate * sign < 0;
   const hadMateAgainstMe = evalBefore.mate !== null && evalBefore.mate * sign < 0;
 
-  const refutationSentence = describeRefutation(
-    fenAfter,
-    refutationPvUci,
-    refutationPvSan,
-    oppName
-  );
-  const whyBestWorks = bestLabel
-    ? describeBestMoveIdea(fenBefore, bestMoveUci, bestLabel, bestPvSan, sideName)
-    : 'Look for a safer, more active continuation.';
-
   let concept = 'Tactical Slip';
   let headline = '';
-  let whatWentWrong = '';
-  let takeaway = '';
   let checklist: string[] = [];
 
   if (nowMateAgainstMe && !hadMateAgainstMe) {
     const mateIn = Math.abs(evalAfter.mate!);
     concept = 'Allowed Checkmate';
-    headline = `${playedSan} walks into forced mate in ${mateIn}`;
-    whatWentWrong = `${moveLabel} leaves your king exposed to a forced mate in ${mateIn}. ${refutationSentence ?? ''}`.trim();
-    takeaway = 'Always check your opponent’s checks and mating squares before moving.';
+    headline = ` Danger Alert: ${playedSan} walks into Mate in ${mateIn}!`;
     checklist = [
-      'Scan every check your opponent could play on the very next turn.',
-      'Protect weak squares around your king (especially f2/f7, g2/g7, and the back rank).',
+      'Before touching a piece, ask: "Does my opponent have a check or mate threat right now?"',
+      'Guard key squares around your king (f2/f7, g2/g7, and your back rank).',
     ];
   } else if (hadMateForMe && (evalAfter.mate === null || evalAfter.mate * sign <= 0)) {
     const mateIn = Math.abs(evalBefore.mate!);
     concept = 'Missed Checkmate';
-    headline = `You had forced mate in ${mateIn} with ${bestLabel}`;
-    whatWentWrong = `${moveLabel} lets ${oppName}'s king slip out of a mating net (${formatEval(evalBefore)} → ${formatEval(evalAfter)}).`;
-    takeaway = 'When the enemy king is boxed in, calculate forcing checks all the way to mate.';
+    headline = `You missed Forced Mate in ${mateIn} (${bestLabel}!)`;
     checklist = [
-      'List all forcing checks before settling for a quiet move.',
-      'Check if your queen, rook, or knight can cut off the king’s last escape square.',
+      'Always scan ALL checks first when the enemy king looks boxed in!',
+      'Look for Queen + Helper batteries or back-rank checks before playing a quiet move.',
     ];
   } else {
     const chessBefore = new Chess(fenBefore);
@@ -347,60 +607,52 @@ export function generateCoachingExplanation(params: {
     if (movedPiece && movedPiece.type !== 'p' && attackersOnDest.length > defendersOnDest.length) {
       const pName = PIECE_NAMES[movedPiece.type];
       concept = 'Hanging Piece';
-      headline = `${playedSan} steps your ${pName} into an attack on ${toSq}`;
-      whatWentWrong = `${moveLabel} puts your ${pName} on ${toSq}, where ${oppName} has ${attackersOnDest.length} attacker${attackersOnDest.length > 1 ? 's' : ''} against your ${defendersOnDest.length} defender${defendersOnDest.length === 1 ? '' : 's'}. ${refutationSentence ?? ''}`.trim();
-      takeaway = `Count attackers vs. defenders before placing your ${pName} on an active square.`;
+      headline = `One-Move Blunder: ${playedSan} hangs your ${pName} on ${toSq}!`;
       checklist = [
-        `Before moving to ${toSq}, ask: "Can my opponent just take this piece?"`,
-        'Check both direct captures and pawn attacks on the destination square.',
+        `Count attackers vs. defenders on ${toSq} BEFORE letting go of your ${pName}.`,
+        'Watch out for sneaky long-range bishops, queens, and pawn captures.',
       ];
     } else if (newlyHanging.length > 0) {
       const target = newlyHanging[0];
       concept = 'Undefended Piece';
-      headline = `${playedSan} leaves the ${PIECE_NAMES[target.type]} on ${target.square} unprotected`;
-      whatWentWrong = `By playing ${moveLabel}, your ${PIECE_NAMES[target.type]} on ${target.square} is left undefended and vulnerable. ${refutationSentence ?? ''}`.trim();
-      takeaway = 'Check whether your move abandons a defender or leaves a piece loose.';
+      headline = `Wait — ${playedSan} abandons your ${PIECE_NAMES[target.type]} on ${target.square}!`;
       checklist = [
-        'Before moving a piece, check what squares or teammates it was defending.',
-        'Scan your own pieces for any "loose" (undefended) pieces after each opponent move.',
+        'Before moving a piece, ask: "What job was this piece doing on Defense?"',
+        'Loose pieces drop off (LPDO) — keep your minor pieces protected!',
       ];
     } else if (bestForkTargets.length >= 2) {
       concept = 'Missed Double Attack';
-      headline = `Missed a fork with ${bestLabel}`;
-      whatWentWrong = `${moveLabel} misses a tactical shot that won material immediately (${formatEval(evalBefore)} → ${formatEval(evalAfter)}).`;
-      takeaway = 'Always look for squares that attack two valuable or undefended targets at once.';
+      headline = `Missed Tactical Shot: ${bestLabel} forks two targets!`;
       checklist = [
-        'Spot undefended enemy pieces and the enemy king — they are prime fork targets.',
-        'Check knight jumps and queen checks that hit two targets simultaneously.',
+        'Look for undefended pieces and the enemy king — they are magnets for forks.',
+        'Always check knight jumps and queen checks that hit two targets at once.',
       ];
     } else if (classification === 'missed_win' || (bestCaptured && winPctLoss >= 12)) {
       concept = bestCaptured ? 'Missed Winning Capture' : 'Missed Winning Chance';
       headline = bestCaptured
-        ? `Missed winning the ${bestCaptured} with ${bestLabel}`
-        : `Let a winning advantage slip (${formatEval(evalBefore)} → ${formatEval(evalAfter)})`;
-      whatWentWrong = `${moveLabel} gives ${oppName} a way back into the game instead of cashing in on your advantage. ${refutationSentence ?? ''}`.trim();
-      takeaway = 'Check all Checks, Captures, and Threats (CCT) before making a quiet move.';
+        ? `Free ${PIECE_CAPS[bestInfo!.move.captured!]} Missed: ${bestLabel} was right there!`
+        : `Missed Knockout Punch: ${bestLabel} was crushing!`;
       checklist = [
-        'Run the CCT checklist on every turn: Checks → Captures → Threats.',
-        'When you are ahead, look for forcing moves that simplify or win material cleanly.',
+        'Use the Gotham Checklist every single turn: Checks → Captures → Attacks!',
+        'When your opponent makes a weird move, pause and ask what they just left undefended.',
       ];
-    } else if (moveNumber <= 10 && !playedSan.includes('O-O') && (bestLabel === 'O-O' || bestLabel === 'O-O-O')) {
+    } else if (
+      moveNumber <= 10 &&
+      !playedSan.includes('O-O') &&
+      (bestLabel === 'O-O' || bestLabel === 'O-O-O')
+    ) {
       concept = 'King Safety';
-      headline = `Delaying castling gave ${oppName} counterplay`;
-      whatWentWrong = `${moveLabel} leaves your king in the center while the position opens up. ${refutationSentence ?? ''}`.trim();
-      takeaway = 'Castle early before launching side attacks or opening central files.';
+      headline = `Get Your King Out of the Center! (${bestLabel} instead of ${playedSan})`;
       checklist = [
-        'In the opening, aim to develop knights & bishops and castle by move 8–10.',
-        'Avoid moving the same piece twice before your king is safe.',
+        'Develop knights & bishops and castle BEFORE starting a fight on the side of the board.',
+        'An uncastled king on e1/e8 is a tactical magnet for pins and checks.',
       ];
     } else if (matAfter < matBefore && winPctLoss >= 10) {
       concept = 'Material Loss';
-      headline = `${playedSan} loses material unnecessarily`;
-      whatWentWrong = `${moveLabel} swings the evaluation from ${formatEval(evalBefore)} to ${formatEval(evalAfter)}. ${refutationSentence ?? ''}`.trim();
-      takeaway = 'Calculate recaptures one move deeper before initiating a trade.';
+      headline = `Bad Trade Alert: ${playedSan} bleeds material!`;
       checklist = [
-        'Count the full capture sequence — including any in-between checks (zwischenzug).',
-        'Ask if the trade helps your opponent activate a rook or queen.',
+        'Calculate one move deeper at the end of every capture chain.',
+        'Watch for "Danger Levels" — can your opponent counter-attack something worth even more?',
       ];
     } else {
       concept =
@@ -409,12 +661,10 @@ export function generateCoachingExplanation(params: {
           : classification === 'mistake'
             ? 'Positional Mistake'
             : 'Inaccuracy';
-      headline = `${bestLabel} was much stronger than ${playedSan}`;
-      whatWentWrong = `${moveLabel} drops your winning chances by ${Math.round(winPctLoss)}% (${formatEval(evalBefore)} → ${formatEval(evalAfter)}). ${refutationSentence ?? ''}`.trim();
-      takeaway = `Step through ${bestLabel} on the board to see how ${sideName} keeps the initiative.`;
+      headline = `${bestLabel} outclasses ${playedSan} (${formatEval(evalBefore)} → ${formatEval(evalAfter)})`;
       checklist = [
-        'Before committing, ask: "What is my opponent’s best reply to this move?"',
-        'Compare your candidate move against one forcing alternative (check, capture, or threat).',
+        'Always ask: "What does my opponent WANT to play on their next move?"',
+        'Run Checks → Captures → Attacks before settling on a passive move.',
       ];
     }
   }
@@ -423,9 +673,10 @@ export function generateCoachingExplanation(params: {
     concept,
     weaknessId: mapConceptToWeakness(concept),
     headline,
-    whatWentWrong,
-    whyBestWorks,
-    takeaway,
+    levyCallout,
+    whatWentWrong: ending.detailedNarrative,
+    whyBestWorks: better.detailedWhy,
+    takeaway: `Checks, Captures, Attacks! Spot why ${bestLabel} works and drill the 5 matching pattern puzzles below.`,
     checklist,
     tags: [concept],
   };

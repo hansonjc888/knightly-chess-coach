@@ -305,6 +305,7 @@ export function createMistakeQuiz(params: {
     playedUci,
     bestMoveSan,
     bestMoveUci,
+    bestPvUci: topBefore.pvUci,
     bestPvSan,
     refutationPvUci,
     refutationPvSan,

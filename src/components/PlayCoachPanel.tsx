@@ -4,6 +4,7 @@ import {
   Bot,
   CheckCircle2,
   Compass,
+  Flame,
   HelpCircle,
   Play,
   RotateCcw,
@@ -252,7 +253,17 @@ export const PlayCoachPanel: React.FC<PlayCoachPanelProps> = ({
                 </div>
               )}
 
-              {/* Checklist once solved */}
+              {/* Levy-style Recap & Checklist once solved */}
+              {quizProgress.moveSolved && (
+                <div className="levy-callout">
+                  <div className="levy-callout-badge">
+                    <Flame size={13} />
+                    <span>Coach’s Take</span>
+                  </div>
+                  <p className="levy-callout-text">{quiz.coaching.levyCallout}</p>
+                </div>
+              )}
+
               {quizProgress.moveSolved && quiz.coaching.checklist.length > 0 && (
                 <div className="checklist-box">
                   <div className="checklist-title">

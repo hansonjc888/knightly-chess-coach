@@ -23,6 +23,7 @@ export interface CoachingExplanation {
   concept: string;
   weaknessId: WeaknessCategory;
   headline: string;
+  levyCallout: string;
   whatWentWrong: string;
   whyBestWorks: string;
   takeaway: string;

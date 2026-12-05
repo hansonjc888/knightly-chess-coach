@@ -8,6 +8,7 @@ import {
   Compass,
   Dumbbell,
   Eye,
+  Flame,
   Lightbulb,
   Play,
   RotateCcw,
@@ -489,6 +490,15 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
 
               <h3 className="coach-headline">{currentMove.coaching.headline}</h3>
 
+              {/* Levy-Style Coach Commentary Banner */}
+              <div className="levy-callout" id="levy-commentary-banner">
+                <div className="levy-callout-badge">
+                  <Flame size={13} />
+                  <span>Coach’s Take</span>
+                </div>
+                <p className="levy-callout-text">{currentMove.coaching.levyCallout}</p>
+              </div>
+
               {/* Interactive Line Preview Banner */}
               {linePreview && activeLineSan.length > 0 && (
                 <div className={`line-preview-bar ${linePreview.mode}`}>
@@ -546,8 +556,8 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                   <div className="lesson-block-title">
                     <ShieldAlert size={13} />
                     {currentMove.classification === 'best' || currentMove.classification === 'good'
-                      ? 'Assessment'
-                      : 'What Went Wrong'}
+                      ? 'Board Verdict'
+                      : `How ${currentMove.san} Gets Punished`}
                   </div>
                   <p className="coach-body">{currentMove.coaching.whatWentWrong}</p>
                 </div>
@@ -556,7 +566,7 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                   <div className="lesson-block best">
                     <div className="lesson-block-title">
                       <BookOpen size={13} />
-                      Why {currentMove.bestMoveSan} Is Better
+                      Why {currentMove.bestMoveSan} Wins the Moment
                     </div>
                     <p className="coach-body">{currentMove.coaching.whyBestWorks}</p>
                   </div>
