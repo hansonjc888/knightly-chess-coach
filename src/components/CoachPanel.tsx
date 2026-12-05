@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Compass,
+  Dumbbell,
   Eye,
   Lightbulb,
   Play,
@@ -20,6 +21,7 @@ import type {
   GameSummary,
   MoveClassification,
 } from '../types/chess';
+import { WEAKNESS_PROFILES, type WeaknessCategory } from '../data/weaknessPuzzles';
 import { formatEval } from '../services/coachExplainer';
 import { EvalGraph } from './EvalGraph';
 
@@ -34,6 +36,16 @@ export interface RetryState {
 export interface LinePreviewState {
   mode: 'best' | 'refutation';
   step: number; // 1..moves.length
+}
+
+export interface PuzzleDrillState {
+  active: boolean;
+  weaknessId: WeaknessCategory;
+  puzzleIndex: number; // 0..4
+  status: 'prompt' | 'wrong' | 'solved';
+  lastAttemptSan: string | null;
+  showHint: boolean;
+  solvedIds: string[];
 }
 
 interface CoachPanelProps {
@@ -55,6 +67,12 @@ interface CoachPanelProps {
   onStartLinePreview: (mode: 'best' | 'refutation') => void;
   onStepLinePreview: (delta: number) => void;
   onExitLinePreview: () => void;
+  puzzleDrill: PuzzleDrillState;
+  onStartPuzzleDrill: (weaknessId: WeaknessCategory, puzzleIndex: number) => void;
+  onExitPuzzleDrill: () => void;
+  onTogglePuzzleHint: () => void;
+  onRevealPuzzleSolution: () => void;
+  onSelectPuzzleIndex: (index: number) => void;
 }
 
 const CLS_LABELS: Record<MoveClassification, { label: string; symbol: string; color: string; bg: string }> = {
@@ -85,6 +103,12 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
   onStartLinePreview,
   onStepLinePreview,
   onExitLinePreview,
+  puzzleDrill,
+  onStartPuzzleDrill,
+  onExitPuzzleDrill,
+  onTogglePuzzleHint,
+  onRevealPuzzleSolution,
+  onSelectPuzzleIndex,
 }) => {
   const [listTab, setListTab] = useState<'moments' | 'moves'>('moments');
   const [onlyMyMoments, setOnlyMyMoments] = useState<boolean>(true);
@@ -119,6 +143,15 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
     if (!currentMove || !linePreview) return [];
     return linePreview.mode === 'best' ? currentMove.bestPvSan : currentMove.refutationPvSan;
   }, [currentMove, linePreview]);
+
+  const currentWeaknessProfile = currentMove
+    ? WEAKNESS_PROFILES[currentMove.coaching.weaknessId]
+    : null;
+
+  const activeDrillProfile = puzzleDrill.active
+    ? WEAKNESS_PROFILES[puzzleDrill.weaknessId]
+    : null;
+  const activePuzzle = activeDrillProfile?.puzzles[puzzleDrill.puzzleIndex] ?? null;
 
   return (
     <div className="coach-column">
@@ -253,9 +286,133 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
         {/* Interactive Eval Graph */}
         <EvalGraph moves={moves} currentPly={currentPly} onSelectPly={onSelectPly} />
 
-        {/* Coaching Card for Current Move */}
+        {/* Coaching Card for Current Move OR Active Pattern Puzzle Drill */}
         <div className="coach-card">
-          {retryState.active && currentMove ? (
+          {puzzleDrill.active && activeDrillProfile && activePuzzle ? (
+            <div className="puzzle-active-card" id="pattern-puzzle-card">
+              <div className="puzzle-active-top">
+                <div>
+                  <div className="puzzle-eyebrow">
+                    <Dumbbell size={13} />
+                    {activeDrillProfile.title} · Puzzle {puzzleDrill.puzzleIndex + 1} of 5
+                  </div>
+                  <h3 className="coach-headline" style={{ marginTop: 2 }}>
+                    {activePuzzle.title}
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-compact"
+                  onClick={onExitPuzzleDrill}
+                >
+                  Back to Game
+                </button>
+              </div>
+
+              {/* 5-puzzle progress pills */}
+              <div className="puzzle-dots-row">
+                {activeDrillProfile.puzzles.map((pz, idx) => {
+                  const isSolved = puzzleDrill.solvedIds.includes(pz.id);
+                  const isCurrent = idx === puzzleDrill.puzzleIndex;
+                  return (
+                    <button
+                      key={pz.id}
+                      type="button"
+                      className={`puzzle-dot-btn ${isCurrent ? 'current' : ''} ${
+                        isSolved ? 'solved' : ''
+                      }`}
+                      onClick={() => onSelectPuzzleIndex(idx)}
+                      title={pz.title}
+                    >
+                      {isSolved ? <CheckCircle2 size={12} /> : idx + 1}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div
+                className={`retry-banner ${
+                  puzzleDrill.status === 'wrong'
+                    ? 'wrong'
+                    : puzzleDrill.status === 'solved'
+                      ? 'solved'
+                      : ''
+                }`}
+              >
+                <div className="retry-title">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                    {puzzleDrill.status === 'solved' ? (
+                      <>
+                        <CheckCircle2 size={16} color="var(--cls-best)" />
+                        Solved! {activePuzzle.solutionSan}
+                      </>
+                    ) : puzzleDrill.status === 'wrong' ? (
+                      <>
+                        <AlertTriangle size={16} color="var(--cls-blunder)" />
+                        {puzzleDrill.lastAttemptSan} isn’t the tactic — try again
+                      </>
+                    ) : (
+                      <>
+                        <Target size={16} color="var(--accent)" />
+                        {activePuzzle.sideToMove === 'w' ? 'White' : 'Black'} to move — find the best move
+                      </>
+                    )}
+                  </span>
+                </div>
+
+                <p className="coach-body" style={{ fontSize: 13 }}>
+                  {puzzleDrill.status === 'solved'
+                    ? activePuzzle.explanation
+                    : puzzleDrill.showHint
+                      ? `Hint: ${activePuzzle.hint}`
+                      : activeDrillProfile.trainingGoal}
+                </p>
+
+                <div className="coach-actions">
+                  {puzzleDrill.status === 'solved' ? (
+                    puzzleDrill.puzzleIndex < activeDrillProfile.puzzles.length - 1 ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        id="next-pattern-puzzle-btn"
+                        onClick={() => onSelectPuzzleIndex(puzzleDrill.puzzleIndex + 1)}
+                      >
+                        Next Puzzle ({puzzleDrill.puzzleIndex + 2}/5)
+                        <ChevronRight size={14} />
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        onClick={onExitPuzzleDrill}
+                      >
+                        All 5 Done — Back to Game
+                      </button>
+                    )
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={onTogglePuzzleHint}
+                      >
+                        <Lightbulb size={14} />
+                        {puzzleDrill.showHint ? 'Hint Shown' : 'Hint'}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-ghost"
+                        onClick={onRevealPuzzleSolution}
+                      >
+                        <Eye size={14} />
+                        Show Solution
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          ) : retryState.active && currentMove ? (
             <div
               className={`retry-banner ${
                 retryState.status === 'wrong'
@@ -462,6 +619,52 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Weakness Summary & 5 Similar Pattern Puzzles for Blunders / Critical Moments */}
+              {currentMove.isCritical && currentWeaknessProfile && (
+                <div className="weakness-drill-box" id="weakness-puzzles-box">
+                  <div className="weakness-drill-header">
+                    <div className="weakness-drill-title">
+                      <Dumbbell size={14} />
+                      Weakness Diagnosis: {currentWeaknessProfile.title}
+                    </div>
+                    <span className="weakness-progress-pill">
+                      {
+                        currentWeaknessProfile.puzzles.filter((p) =>
+                          puzzleDrill.solvedIds.includes(p.id)
+                        ).length
+                      }
+                      /5 solved
+                    </span>
+                  </div>
+
+                  <p className="coach-body" style={{ fontSize: 12.5 }}>
+                    {currentWeaknessProfile.weaknessSummary}
+                  </p>
+
+                  <div className="puzzle-chip-list">
+                    {currentWeaknessProfile.puzzles.map((pz, idx) => {
+                      const solved = puzzleDrill.solvedIds.includes(pz.id);
+                      return (
+                        <button
+                          key={pz.id}
+                          type="button"
+                          className={`puzzle-chip ${solved ? 'solved' : ''}`}
+                          onClick={() =>
+                            onStartPuzzleDrill(currentWeaknessProfile.id, idx)
+                          }
+                        >
+                          <span className="puzzle-chip-num">
+                            {solved ? <CheckCircle2 size={13} /> : `#${idx + 1}`}
+                          </span>
+                          <span className="puzzle-chip-title">{pz.title}</span>
+                          <ChevronRight size={13} style={{ flexShrink: 0, opacity: 0.6 }} />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -471,7 +674,7 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
               </div>
               <p className="coach-body">
                 {criticalMoments.length > 0
-                  ? `Stockfish found ${criticalMoments.length} critical moment${criticalMoments.length === 1 ? '' : 's'} to study. Tap any moment below or press Next Critical Moment under the board.`
+                  ? `Stockfish found ${criticalMoments.length} critical moment${criticalMoments.length === 1 ? '' : 's'} to study. Tap any moment below to see the weakness summary and practice 5 matching pattern puzzles.`
                   : isAnalyzing
                     ? 'Stockfish 19 is scanning each move to pinpoint blunders, mistakes, and missed wins…'
                     : 'Step through the moves or tap any point on the evaluation timeline.'}
@@ -554,7 +757,7 @@ export const CoachPanel: React.FC<CoachPanelProps> = ({
                             </span>
                           </div>
                           <div className="moment-sub">
-                            {m.coaching.concept} · {m.coaching.headline}
+                            {m.coaching.concept} · 5 pattern puzzles
                           </div>
                         </div>
                       </div>

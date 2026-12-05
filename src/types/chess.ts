@@ -1,3 +1,5 @@
+import type { WeaknessCategory } from '../data/weaknessPuzzles';
+
 export type PieceColor = 'w' | 'b';
 
 export type MoveClassification =
@@ -19,6 +21,7 @@ export interface EvalScore {
 
 export interface CoachingExplanation {
   concept: string;
+  weaknessId: WeaknessCategory;
   headline: string;
   whatWentWrong: string;
   whyBestWorks: string;

@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AnalyzedMove, ChessComGame, EvalScore, PieceColor } from './types/chess';
+import { WEAKNESS_PROFILES, type WeaknessCategory } from './data/weaknessPuzzles';
 import { fetchChessComGames, SAMPLE_GAMES } from './services/chessComApi';
 import {
   analyzeGameWithStockfish,
@@ -26,7 +27,12 @@ import {
 import { createMistakeQuiz } from './services/sparringCoach';
 import { type BoardArrow, ChessBoard } from './components/ChessBoard';
 import { EvalBar } from './components/EvalBar';
-import { CoachPanel, type LinePreviewState, type RetryState } from './components/CoachPanel';
+import {
+  CoachPanel,
+  type LinePreviewState,
+  type PuzzleDrillState,
+  type RetryState,
+} from './components/CoachPanel';
 import {
   BOT_LEVELS,
   type BotLevel,
@@ -91,6 +97,16 @@ const INITIAL_RETRY: RetryState = {
   showHint: false,
 };
 
+const INITIAL_PUZZLE_DRILL: PuzzleDrillState = {
+  active: false,
+  weaknessId: 'hanging_piece',
+  puzzleIndex: 0,
+  status: 'prompt',
+  lastAttemptSan: null,
+  showHint: false,
+  solvedIds: [],
+};
+
 export function App() {
   const [appMode, setAppMode] = useState<'review' | 'play'>('review');
 
@@ -114,6 +130,7 @@ export function App() {
   const [currentPly, setCurrentPly] = useState(0);
   const [retryState, setRetryState] = useState<RetryState>(INITIAL_RETRY);
   const [linePreview, setLinePreview] = useState<LinePreviewState | null>(null);
+  const [puzzleDrill, setPuzzleDrill] = useState<PuzzleDrillState>(INITIAL_PUZZLE_DRILL);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -158,6 +175,7 @@ export function App() {
     setCurrentPly(0);
     setRetryState(INITIAL_RETRY);
     setLinePreview(null);
+    setPuzzleDrill((prev) => ({ ...prev, active: false }));
     setOrientation(activeGame.userColor ?? 'w');
     setIsAnalyzing(true);
     setProgress({ completed: 0, total: parsedGame.fens.length });
@@ -234,7 +252,6 @@ export function App() {
           setPlayStatus(`Coach played ${moved.san}. Your turn!`);
         }
 
-        // Quick eval update for the eval bar
         const ev = await stockfishClient.evaluateFen(nextFen, 8);
         if (playSessionRef.current === sessionId) {
           setPlayEval({
@@ -303,7 +320,6 @@ export function App() {
     const moveNumber = Math.floor(playHistory.length / 2) + 1;
     const sessionId = playSessionRef.current;
 
-    // Show user's move immediately while Coach checks it
     setPlayFen(fenAfter);
     setPlayLastMove({ from: moved.from, to: moved.to });
     setPlayThinking(true);
@@ -339,7 +355,6 @@ export function App() {
       });
 
       if (quiz) {
-        // KEY MISTAKE! Stop and take back to fenBefore, then quiz the user!
         setPlayFen(fenBefore);
         setPlayLastMove(null);
         setPlayEval(quiz.evalBefore);
@@ -355,7 +370,6 @@ export function App() {
         return;
       }
 
-      // Good / Best move — commit to history and let Coach reply
       setPlayHistory((prev) => [...prev, moved.san]);
       setPlayFenStack((prev) => [...prev, fenAfter]);
       setPlayEval({
@@ -410,7 +424,6 @@ export function App() {
 
   const handlePlayUndo = () => {
     if (playThinking || quizProgress || playFenStack.length <= 1) return;
-    // Undo back to the user's previous turn (2 plies if bot replied, else 1 ply)
     const stepsBack = playFenStack.length >= 3 ? 2 : 1;
     const nextStack = playFenStack.slice(0, playFenStack.length - stepsBack);
     const nextHistory = playHistory.slice(0, playHistory.length - stepsBack);
@@ -456,6 +469,7 @@ export function App() {
       setCurrentPly(clamped);
       setRetryState(INITIAL_RETRY);
       setLinePreview(null);
+      setPuzzleDrill((prev) => ({ ...prev, active: false }));
     },
     [parsedGame.moves.length]
   );
@@ -476,7 +490,7 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (appMode !== 'review') return;
+      if (appMode !== 'review' || puzzleDrill.active) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
       if (e.key === 'ArrowLeft') {
@@ -497,9 +511,78 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appMode, currentPly, handleSelectPly, parsedGame.moves.length]);
+  }, [appMode, puzzleDrill.active, currentPly, handleSelectPly, parsedGame.moves.length]);
 
   const currentMove = currentPly > 0 ? analyzedMoves[currentPly - 1] ?? null : null;
+
+  const activePuzzle = useMemo(() => {
+    if (!puzzleDrill.active) return null;
+    return WEAKNESS_PROFILES[puzzleDrill.weaknessId]?.puzzles[puzzleDrill.puzzleIndex] ?? null;
+  }, [puzzleDrill.active, puzzleDrill.weaknessId, puzzleDrill.puzzleIndex]);
+
+  const handleStartPuzzleDrill = (weaknessId: WeaknessCategory, puzzleIndex: number) => {
+    const pz = WEAKNESS_PROFILES[weaknessId]?.puzzles[puzzleIndex];
+    if (!pz) return;
+    setRetryState(INITIAL_RETRY);
+    setLinePreview(null);
+    setOrientation(pz.sideToMove);
+    setPuzzleDrill((prev) => ({
+      ...prev,
+      active: true,
+      weaknessId,
+      puzzleIndex,
+      status: 'prompt',
+      lastAttemptSan: null,
+      showHint: false,
+    }));
+  };
+
+  const handleSelectPuzzleIndex = (index: number) => {
+    const pz = WEAKNESS_PROFILES[puzzleDrill.weaknessId]?.puzzles[index];
+    if (!pz) return;
+    setOrientation(pz.sideToMove);
+    setPuzzleDrill((prev) => ({
+      ...prev,
+      puzzleIndex: index,
+      status: 'prompt',
+      lastAttemptSan: null,
+      showHint: false,
+    }));
+  };
+
+  const handlePuzzleMove = (from: string, to: string) => {
+    if (!puzzleDrill.active || !activePuzzle || puzzleDrill.status === 'solved') return;
+    const sim = new Chess(activePuzzle.fen);
+    let moved;
+    try {
+      moved = sim.move({ from: from as Square, to: to as Square, promotion: 'q' });
+    } catch {
+      return;
+    }
+    if (!moved) return;
+
+    const uci = `${moved.from}${moved.to}${moved.promotion ?? ''}`;
+    const isExactMatch = uci.slice(0, 4) === activePuzzle.solutionUci.slice(0, 4);
+    const isAlsoCheckmate = sim.isCheckmate();
+
+    if (isExactMatch || isAlsoCheckmate) {
+      setPuzzleDrill((prev) => ({
+        ...prev,
+        status: 'solved',
+        lastAttemptSan: moved.san,
+        showHint: false,
+        solvedIds: prev.solvedIds.includes(activePuzzle.id)
+          ? prev.solvedIds
+          : [...prev.solvedIds, activePuzzle.id],
+      }));
+    } else {
+      setPuzzleDrill((prev) => ({
+        ...prev,
+        status: 'wrong',
+        lastAttemptSan: moved.san,
+      }));
+    }
+  };
 
   const previewReplay = useMemo(() => {
     if (!linePreview || !currentMove) return null;
@@ -510,6 +593,11 @@ export function App() {
   }, [linePreview, currentMove]);
 
   const reviewDisplayedFen = useMemo(() => {
+    if (puzzleDrill.active && activePuzzle) {
+      return puzzleDrill.status === 'solved'
+        ? replayUciSteps(activePuzzle.fen, [activePuzzle.solutionUci], 1).fen
+        : activePuzzle.fen;
+    }
     if (previewReplay) return previewReplay.fen;
     if (retryState.active && currentMove) {
       return retryState.status === 'solved'
@@ -517,9 +605,10 @@ export function App() {
         : currentMove.fenBefore;
     }
     return parsedGame.fens[currentPly] ?? parsedGame.fens[0];
-  }, [previewReplay, retryState, currentMove, parsedGame.fens, currentPly]);
+  }, [puzzleDrill, activePuzzle, previewReplay, retryState, currentMove, parsedGame.fens, currentPly]);
 
   const reviewDisplayedEval = useMemo(() => {
+    if (puzzleDrill.active) return null;
     if (linePreview && currentMove) {
       return linePreview.mode === 'best' ? currentMove.evalBefore : currentMove.evalAfter;
     }
@@ -527,9 +616,21 @@ export function App() {
     if (currentMove) return currentMove.evalAfter;
     if (analyzedMoves[0]) return analyzedMoves[0].evalBefore;
     return null;
-  }, [linePreview, retryState.active, currentMove, analyzedMoves]);
+  }, [puzzleDrill.active, linePreview, retryState.active, currentMove, analyzedMoves]);
 
   const reviewArrows = useMemo<BoardArrow[]>(() => {
+    if (puzzleDrill.active && activePuzzle) {
+      if (puzzleDrill.status === 'solved') {
+        return [
+          {
+            from: activePuzzle.solutionUci.slice(0, 2),
+            to: activePuzzle.solutionUci.slice(2, 4),
+            color: '#257a55',
+          },
+        ];
+      }
+      return [];
+    }
     if (!currentMove) return [];
     if (previewReplay && previewReplay.lastMove) {
       return [
@@ -567,7 +668,7 @@ export function App() {
       });
     }
     return arrows;
-  }, [currentMove, previewReplay, linePreview?.mode, retryState]);
+  }, [puzzleDrill, activePuzzle, currentMove, previewReplay, linePreview?.mode, retryState]);
 
   const playArrows = useMemo<BoardArrow[]>(() => {
     if (!quizProgress) return [];
@@ -632,12 +733,24 @@ export function App() {
   const displayedEval = appMode === 'play' ? playEval : reviewDisplayedEval;
   const boardArrows = appMode === 'play' ? playArrows : reviewArrows;
   const boardBadge =
-    appMode === 'review' && currentMove && !retryState.active && !linePreview
+    appMode === 'review' &&
+    currentMove &&
+    !retryState.active &&
+    !linePreview &&
+    !puzzleDrill.active
       ? { square: currentMove.to, classification: currentMove.classification }
       : null;
 
   const lastMoveHighlight = useMemo(() => {
     if (appMode === 'play') return playLastMove;
+    if (puzzleDrill.active && activePuzzle) {
+      return puzzleDrill.status === 'solved'
+        ? {
+            from: activePuzzle.solutionUci.slice(0, 2),
+            to: activePuzzle.solutionUci.slice(2, 4),
+          }
+        : null;
+    }
     if (previewReplay) return previewReplay.lastMove;
     if (retryState.active) {
       if (retryState.status === 'solved' && currentMove && currentMove.bestMoveUci.length >= 4) {
@@ -651,7 +764,17 @@ export function App() {
     if (currentPly === 0) return null;
     const raw = parsedGame.moves[currentPly - 1];
     return raw ? { from: raw.from, to: raw.to } : null;
-  }, [appMode, playLastMove, previewReplay, retryState, currentMove, currentPly, parsedGame.moves]);
+  }, [
+    appMode,
+    playLastMove,
+    puzzleDrill,
+    activePuzzle,
+    previewReplay,
+    retryState,
+    currentMove,
+    currentPly,
+    parsedGame.moves,
+  ]);
 
   const materialDiff = useMemo(() => computeMaterialDiff(displayedFen), [displayedFen]);
 
@@ -660,39 +783,68 @@ export function App() {
       ? orientation === playUserColor
         ? { username: `Stockfish Coach (${botLevel.label})`, rating: null }
         : { username: 'You', rating: null }
-      : orientation === 'w'
-        ? activeGame.black
-        : activeGame.white;
+      : puzzleDrill.active && activePuzzle
+        ? {
+            username:
+              orientation === activePuzzle.sideToMove ? 'Puzzle Opponent' : 'You (Puzzle)',
+            rating: null,
+          }
+        : orientation === 'w'
+          ? activeGame.black
+          : activeGame.white;
 
   const bottomPlayer =
     appMode === 'play'
       ? orientation === playUserColor
         ? { username: 'You', rating: null }
         : { username: `Stockfish Coach (${botLevel.label})`, rating: null }
-      : orientation === 'w'
-        ? activeGame.white
-        : activeGame.black;
+      : puzzleDrill.active && activePuzzle
+        ? {
+            username:
+              orientation === activePuzzle.sideToMove ? 'You (Puzzle)' : 'Puzzle Opponent',
+            rating: null,
+          }
+        : orientation === 'w'
+          ? activeGame.white
+          : activeGame.black;
 
   const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor: PieceColor = orientation;
   const topIsUser =
-    appMode === 'play' ? topColor === playUserColor : activeGame.userColor === topColor;
+    appMode === 'play'
+      ? topColor === playUserColor
+      : puzzleDrill.active && activePuzzle
+        ? topColor === activePuzzle.sideToMove
+        : activeGame.userColor === topColor;
   const bottomIsUser =
-    appMode === 'play' ? bottomColor === playUserColor : activeGame.userColor === bottomColor;
+    appMode === 'play'
+      ? bottomColor === playUserColor
+      : puzzleDrill.active && activePuzzle
+        ? bottomColor === activePuzzle.sideToMove
+        : activeGame.userColor === bottomColor;
 
-  const hintSquare =
-    appMode === 'review' &&
-    retryState.active &&
-    retryState.showHint &&
-    currentMove &&
-    currentMove.bestMoveUci.length >= 2
-      ? currentMove.bestMoveUci.slice(0, 2)
-      : null;
+  const hintSquare = useMemo(() => {
+    if (appMode !== 'review') return null;
+    if (puzzleDrill.active && puzzleDrill.showHint && activePuzzle) {
+      return activePuzzle.solutionUci.slice(0, 2);
+    }
+    if (
+      retryState.active &&
+      retryState.showHint &&
+      currentMove &&
+      currentMove.bestMoveUci.length >= 2
+    ) {
+      return currentMove.bestMoveUci.slice(0, 2);
+    }
+    return null;
+  }, [appMode, puzzleDrill, activePuzzle, retryState, currentMove]);
 
   const isBoardInteractive =
     appMode === 'play'
       ? !playThinking && !playGameOver && !quizProgress
-      : retryState.active && retryState.status !== 'solved';
+      : puzzleDrill.active
+        ? puzzleDrill.status !== 'solved'
+        : retryState.active && retryState.status !== 'solved';
 
   return (
     <div className="app-shell">
@@ -823,7 +975,13 @@ export function App() {
               badge={boardBadge}
               interactive={isBoardInteractive}
               hintSquare={hintSquare}
-              onUserMove={appMode === 'play' ? handlePlayUserMove : handleRetryMove}
+              onUserMove={
+                appMode === 'play'
+                  ? handlePlayUserMove
+                  : puzzleDrill.active
+                    ? handlePuzzleMove
+                    : handleRetryMove
+              }
             />
           </div>
 
@@ -845,7 +1003,7 @@ export function App() {
             </div>
           </div>
 
-          {/* Transport Bar (Review Mode) or Quick Flip Bar (Play Mode) */}
+          {/* Transport Bar */}
           {appMode === 'review' ? (
             <div className="transport-bar">
               <div className="transport-group">
@@ -948,6 +1106,7 @@ export function App() {
             onStartRetry={(ply) => {
               setCurrentPly(ply);
               setLinePreview(null);
+              setPuzzleDrill((prev) => ({ ...prev, active: false }));
               setRetryState({
                 active: true,
                 targetPly: ply,
@@ -964,6 +1123,7 @@ export function App() {
             linePreview={linePreview}
             onStartLinePreview={(mode) => {
               setRetryState(INITIAL_RETRY);
+              setPuzzleDrill((prev) => ({ ...prev, active: false }));
               setLinePreview({ mode, step: 1 });
             }}
             onStepLinePreview={(delta) => {
@@ -978,6 +1138,27 @@ export function App() {
               });
             }}
             onExitLinePreview={() => setLinePreview(null)}
+            puzzleDrill={puzzleDrill}
+            onStartPuzzleDrill={handleStartPuzzleDrill}
+            onExitPuzzleDrill={() => {
+              setPuzzleDrill((prev) => ({ ...prev, active: false }));
+              setOrientation(activeGame.userColor ?? 'w');
+            }}
+            onTogglePuzzleHint={() =>
+              setPuzzleDrill((prev) => ({ ...prev, showHint: !prev.showHint }))
+            }
+            onRevealPuzzleSolution={() => {
+              if (!activePuzzle) return;
+              setPuzzleDrill((prev) => ({
+                ...prev,
+                status: 'solved',
+                showHint: false,
+                solvedIds: prev.solvedIds.includes(activePuzzle.id)
+                  ? prev.solvedIds
+                  : [...prev.solvedIds, activePuzzle.id],
+              }));
+            }}
+            onSelectPuzzleIndex={handleSelectPuzzleIndex}
           />
         ) : (
           <PlayCoachPanel

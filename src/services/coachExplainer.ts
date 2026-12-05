@@ -5,6 +5,7 @@ import type {
   MoveClassification,
   PieceColor,
 } from '../types/chess';
+import { mapConceptToWeakness } from '../data/weaknessPuzzles';
 
 const PIECE_NAMES: Record<string, string> = {
   p: 'pawn',
@@ -252,6 +253,7 @@ export function generateCoachingExplanation(params: {
     }
     return {
       concept,
+      weaknessId: mapConceptToWeakness(concept),
       headline: `Strongest move: ${playedSan}`,
       whatWentWrong,
       whyBestWorks: 'No stronger continuation was available in this position.',
@@ -264,6 +266,7 @@ export function generateCoachingExplanation(params: {
   if (classification === 'good') {
     return {
       concept: 'Solid Move',
+      weaknessId: 'calculation_endgame',
       headline: `Solid choice: ${playedSan}`,
       whatWentWrong: `${moveLabel} keeps the position stable (${formatEval(evalAfter)}).`,
       whyBestWorks:
@@ -418,6 +421,7 @@ export function generateCoachingExplanation(params: {
 
   return {
     concept,
+    weaknessId: mapConceptToWeakness(concept),
     headline,
     whatWentWrong,
     whyBestWorks,

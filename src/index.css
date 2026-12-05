@@ -1759,3 +1759,164 @@ button {
     justify-content: flex-end;
   }
 }
+
+/* Weakness Summary & 5 Pattern Puzzles */
+.weakness-drill-box {
+  margin-top: 4px;
+  padding: 12px 13px;
+  border-radius: var(--radius-md);
+  background: #f7f4ec;
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.weakness-drill-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.weakness-drill-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--bg-ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.weakness-progress-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--accent);
+}
+
+.puzzle-chip-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.puzzle-chip {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  transition: border-color 0.12s ease, background-color 0.12s ease;
+}
+
+.puzzle-chip:hover {
+  border-color: var(--accent);
+  background: #fcfbf8;
+}
+
+.puzzle-chip.solved {
+  border-color: #b4dfc8;
+  background: var(--cls-best-bg);
+  color: var(--cls-best);
+}
+
+.puzzle-chip-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  width: 24px;
+  height: 22px;
+  border-radius: 5px;
+  background: var(--bg-surface-subtle);
+  color: var(--text-secondary);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.puzzle-chip.solved .puzzle-chip-num {
+  background: #ffffff;
+  color: var(--cls-best);
+}
+
+.puzzle-chip-title {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.puzzle-active-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.puzzle-active-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.puzzle-eyebrow {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.puzzle-dots-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.puzzle-dot-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+.puzzle-dot-btn.current {
+  border-color: var(--bg-ink);
+  background: var(--bg-ink);
+  color: var(--text-inverse);
+}
+
+.puzzle-dot-btn.solved {
+  border-color: var(--cls-best);
+  background: var(--cls-best-bg);
+  color: var(--cls-best);
+}
+
+.puzzle-dot-btn.current.solved {
+  background: var(--cls-best);
+  color: #ffffff;
+}
