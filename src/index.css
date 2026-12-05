@@ -1920,3 +1920,144 @@ button {
   background: var(--cls-best);
   color: #ffffff;
 }
+
+/* Caro-Kann Opening Trainer */
+.ck-line-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: #fbfaf7;
+}
+
+.ck-line-tab {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  border-radius: 99px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.ck-line-tab:hover {
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+
+.ck-line-tab.active {
+  background: var(--bg-ink);
+  border-color: var(--bg-ink);
+  color: var(--text-inverse);
+}
+
+.ck-line-tab.mastered:not(.active) {
+  border-color: #a9d9c0;
+  background: var(--cls-best-bg);
+  color: var(--cls-best);
+}
+
+.ck-line-num {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: rgba(120, 113, 108, 0.14);
+  display: grid;
+  place-items: center;
+}
+
+.ck-line-tab.active .ck-line-num {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.ck-step-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ck-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ck-move-badge {
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 3px 10px;
+  border-radius: 99px;
+}
+
+.ck-move-badge.white {
+  background: var(--bg-surface-subtle);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+
+.ck-move-badge.black {
+  background: var(--bg-ink);
+  color: var(--text-inverse);
+}
+
+.ck-timeline {
+  padding: 10px 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.ck-move-pill {
+  border: 1px solid var(--border-subtle);
+  background: #faf8f4;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 3px 8px;
+  border-radius: 6px;
+}
+
+.ck-move-pill:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.ck-move-pill.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.ck-move-pill.locked {
+  opacity: 0.45;
+}
+
+.ck-plan-box {
+  padding: 12px 14px;
+  background: #fbfaf7;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+@media (max-width: 640px) {
+  .mode-tab {
+    padding: 5px 8px;
+    font-size: 11.5px;
+  }
+  .ck-line-tabs {
+    padding: 8px 10px;
+  }
+}

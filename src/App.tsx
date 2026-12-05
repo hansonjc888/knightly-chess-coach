@@ -10,12 +10,14 @@ import {
   FileText,
   FlipVertical2,
   FolderOpen,
+  GraduationCap,
   Search,
   Swords,
   Zap,
 } from 'lucide-react';
 import type { AnalyzedMove, ChessComGame, EvalScore, PieceColor } from './types/chess';
 import { WEAKNESS_PROFILES, type WeaknessCategory } from './data/weaknessPuzzles';
+import { CARO_KANN_LINES } from './data/caroKannLines';
 import { fetchChessComGames, SAMPLE_GAMES } from './services/chessComApi';
 import {
   analyzeGameWithStockfish,
@@ -39,6 +41,7 @@ import {
   PlayCoachPanel,
   type SparringQuizProgress,
 } from './components/PlayCoachPanel';
+import { CaroKannPanel, type CaroKannQuizState } from './components/CaroKannPanel';
 import { GamePickerModal } from './components/GamePickerModal';
 
 const PIECE_VALUES: Record<string, number> = { p: 1, n: 3, b: 3, r: 5, q: 9 };
@@ -77,6 +80,21 @@ function replayUciSteps(startFen: string, uciMoves: string[], count: number) {
   return { fen: chess.fen(), lastMove };
 }
 
+function replaySanSteps(sanMoves: string[], count: number) {
+  const chess = new Chess();
+  let lastMove: { from: string; to: string; color: PieceColor } | null = null;
+  for (let i = 0; i < Math.min(count, sanMoves.length); i++) {
+    try {
+      const m = chess.move(sanMoves[i]);
+      if (!m) break;
+      lastMove = { from: m.from, to: m.to, color: m.color };
+    } catch {
+      break;
+    }
+  }
+  return { fen: chess.fen(), lastMove };
+}
+
 function getGameOverMessage(chess: Chess): string | null {
   if (chess.isCheckmate()) {
     const winner = chess.turn() === 'w' ? 'Black' : 'White';
@@ -107,8 +125,17 @@ const INITIAL_PUZZLE_DRILL: PuzzleDrillState = {
   solvedIds: [],
 };
 
+const INITIAL_CK_QUIZ: CaroKannQuizState = {
+  active: false,
+  expectedIndex: 1,
+  status: 'prompt',
+  lastAttemptSan: null,
+  showHint: false,
+  completedLineIds: [],
+};
+
 export function App() {
-  const [appMode, setAppMode] = useState<'review' | 'play'>('review');
+  const [appMode, setAppMode] = useState<'review' | 'play' | 'carokann'>('review');
 
   // --- REVIEW MODE STATE ---
   const [usernameInput, setUsernameInput] = useState('');
@@ -148,6 +175,34 @@ export function App() {
   const [mistakesCaught, setMistakesCaught] = useState(0);
   const [quizProgress, setQuizProgress] = useState<SparringQuizProgress | null>(null);
   const playSessionRef = useRef(0);
+
+  // --- CARO-KANN TRAINER STATE ---
+  const [ckLineId, setCkLineId] = useState<string>(CARO_KANN_LINES[0].id);
+  const [ckStepIndex, setCkStepIndex] = useState<number>(0);
+  const [ckQuiz, setCkQuiz] = useState<CaroKannQuizState>(INITIAL_CK_QUIZ);
+
+  const selectedCkLine = useMemo(
+    () => CARO_KANN_LINES.find((l) => l.id === ckLineId) ?? CARO_KANN_LINES[0],
+    [ckLineId]
+  );
+
+  const ckSanList = useMemo(() => selectedCkLine.steps.map((s) => s.san), [selectedCkLine]);
+
+  const ckBoardState = useMemo(() => {
+    const count = ckQuiz.active ? ckQuiz.expectedIndex : ckStepIndex;
+    return replaySanSteps(ckSanList, count);
+  }, [ckSanList, ckQuiz.active, ckQuiz.expectedIndex, ckStepIndex]);
+
+  const ckExpectedMoveDetails = useMemo(() => {
+    if (!ckQuiz.active || ckQuiz.expectedIndex >= ckSanList.length) return null;
+    const chess = new Chess(ckBoardState.fen);
+    try {
+      const m = chess.move(ckSanList[ckQuiz.expectedIndex]);
+      return m ? { from: m.from, to: m.to, san: m.san } : null;
+    } catch {
+      return null;
+    }
+  }, [ckQuiz.active, ckQuiz.expectedIndex, ckSanList, ckBoardState.fen]);
 
   const parsedGame = useMemo(() => {
     try {
@@ -435,6 +490,50 @@ export function App() {
     setPlayStatus('Took back the last turn. Your move!');
   };
 
+  // --- CARO-KANN QUIZ HANDLER ---
+  const handleCkQuizMove = (from: string, to: string) => {
+    if (!ckQuiz.active || ckQuiz.status === 'complete' || !ckExpectedMoveDetails) return;
+    const sim = new Chess(ckBoardState.fen);
+    let moved;
+    try {
+      moved = sim.move({ from: from as Square, to: to as Square, promotion: 'q' });
+    } catch {
+      return;
+    }
+    if (!moved) return;
+
+    if (moved.from === ckExpectedMoveDetails.from && moved.to === ckExpectedMoveDetails.to) {
+      // Advance past Black's move AND auto-play White's next move (if any)
+      const nextBlackIndex = ckQuiz.expectedIndex + 2;
+      if (nextBlackIndex >= selectedCkLine.steps.length) {
+        setCkQuiz((prev) => ({
+          ...prev,
+          expectedIndex: selectedCkLine.steps.length,
+          status: 'complete',
+          lastAttemptSan: moved.san,
+          showHint: false,
+          completedLineIds: prev.completedLineIds.includes(selectedCkLine.id)
+            ? prev.completedLineIds
+            : [...prev.completedLineIds, selectedCkLine.id],
+        }));
+      } else {
+        setCkQuiz((prev) => ({
+          ...prev,
+          expectedIndex: nextBlackIndex,
+          status: 'prompt',
+          lastAttemptSan: moved.san,
+          showHint: false,
+        }));
+      }
+    } else {
+      setCkQuiz((prev) => ({
+        ...prev,
+        status: 'wrong',
+        lastAttemptSan: moved.san,
+      }));
+    }
+  };
+
   // --- REVIEW MODE HANDLERS ---
   const handleSearchUsername = useCallback(async (rawName: string) => {
     const clean = rawName.trim();
@@ -490,9 +589,29 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (appMode !== 'review' || puzzleDrill.active) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+
+      if (appMode === 'carokann' && !ckQuiz.active) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setCkStepIndex((s) => Math.max(0, s - 1));
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          setCkStepIndex((s) => Math.min(selectedCkLine.steps.length, s + 1));
+        } else if (e.key === 'Home') {
+          e.preventDefault();
+          setCkStepIndex(0);
+        } else if (e.key === 'End') {
+          e.preventDefault();
+          setCkStepIndex(selectedCkLine.steps.length);
+        } else if (e.key.toLowerCase() === 'f') {
+          setOrientation((o) => (o === 'w' ? 'b' : 'w'));
+        }
+        return;
+      }
+
+      if (appMode !== 'review' || puzzleDrill.active) return;
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         handleSelectPly(currentPly - 1);
@@ -511,7 +630,15 @@ export function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appMode, puzzleDrill.active, currentPly, handleSelectPly, parsedGame.moves.length]);
+  }, [
+    appMode,
+    ckQuiz.active,
+    selectedCkLine.steps.length,
+    puzzleDrill.active,
+    currentPly,
+    handleSelectPly,
+    parsedGame.moves.length,
+  ]);
 
   const currentMove = currentPly > 0 ? analyzedMoves[currentPly - 1] ?? null : null;
 
@@ -699,6 +826,17 @@ export function App() {
     return arrows;
   }, [quizProgress]);
 
+  const ckArrows = useMemo<BoardArrow[]>(() => {
+    if (ckQuiz.active || !ckBoardState.lastMove) return [];
+    return [
+      {
+        from: ckBoardState.lastMove.from,
+        to: ckBoardState.lastMove.to,
+        color: ckBoardState.lastMove.color === 'b' ? '#257a55' : '#57534e',
+      },
+    ];
+  }, [ckQuiz.active, ckBoardState.lastMove]);
+
   const handleRetryMove = (from: string, to: string) => {
     if (!retryState.active || !currentMove) return;
     const sim = new Chess(currentMove.fenBefore);
@@ -728,10 +866,20 @@ export function App() {
     }
   };
 
-  // Unified board values for Review vs Play mode
-  const displayedFen = appMode === 'play' ? playFen : reviewDisplayedFen;
-  const displayedEval = appMode === 'play' ? playEval : reviewDisplayedEval;
-  const boardArrows = appMode === 'play' ? playArrows : reviewArrows;
+  // Unified board values across all 3 pages
+  const displayedFen =
+    appMode === 'play'
+      ? playFen
+      : appMode === 'carokann'
+        ? ckBoardState.fen
+        : reviewDisplayedFen;
+
+  const displayedEval =
+    appMode === 'play' ? playEval : appMode === 'carokann' ? null : reviewDisplayedEval;
+
+  const boardArrows =
+    appMode === 'play' ? playArrows : appMode === 'carokann' ? ckArrows : reviewArrows;
+
   const boardBadge =
     appMode === 'review' &&
     currentMove &&
@@ -743,6 +891,11 @@ export function App() {
 
   const lastMoveHighlight = useMemo(() => {
     if (appMode === 'play') return playLastMove;
+    if (appMode === 'carokann') {
+      return ckBoardState.lastMove
+        ? { from: ckBoardState.lastMove.from, to: ckBoardState.lastMove.to }
+        : null;
+    }
     if (puzzleDrill.active && activePuzzle) {
       return puzzleDrill.status === 'solved'
         ? {
@@ -767,6 +920,7 @@ export function App() {
   }, [
     appMode,
     playLastMove,
+    ckBoardState.lastMove,
     puzzleDrill,
     activePuzzle,
     previewReplay,
@@ -783,47 +937,64 @@ export function App() {
       ? orientation === playUserColor
         ? { username: `Stockfish Coach (${botLevel.label})`, rating: null }
         : { username: 'You', rating: null }
-      : puzzleDrill.active && activePuzzle
-        ? {
-            username:
-              orientation === activePuzzle.sideToMove ? 'Puzzle Opponent' : 'You (Puzzle)',
-            rating: null,
-          }
-        : orientation === 'w'
-          ? activeGame.black
-          : activeGame.white;
+      : appMode === 'carokann'
+        ? orientation === 'b'
+          ? { username: 'White (1. e4)', rating: null }
+          : { username: 'Black (Caro-Kann)', rating: null }
+        : puzzleDrill.active && activePuzzle
+          ? {
+              username:
+                orientation === activePuzzle.sideToMove ? 'Puzzle Opponent' : 'You (Puzzle)',
+              rating: null,
+            }
+          : orientation === 'w'
+            ? activeGame.black
+            : activeGame.white;
 
   const bottomPlayer =
     appMode === 'play'
       ? orientation === playUserColor
         ? { username: 'You', rating: null }
         : { username: `Stockfish Coach (${botLevel.label})`, rating: null }
-      : puzzleDrill.active && activePuzzle
-        ? {
-            username:
-              orientation === activePuzzle.sideToMove ? 'You (Puzzle)' : 'Puzzle Opponent',
-            rating: null,
-          }
-        : orientation === 'w'
-          ? activeGame.white
-          : activeGame.black;
+      : appMode === 'carokann'
+        ? orientation === 'b'
+          ? { username: 'Black (Caro-Kann)', rating: null }
+          : { username: 'White (1. e4)', rating: null }
+        : puzzleDrill.active && activePuzzle
+          ? {
+              username:
+                orientation === activePuzzle.sideToMove ? 'You (Puzzle)' : 'Puzzle Opponent',
+              rating: null,
+            }
+          : orientation === 'w'
+            ? activeGame.white
+            : activeGame.black;
 
   const topColor: PieceColor = orientation === 'w' ? 'b' : 'w';
   const bottomColor: PieceColor = orientation;
   const topIsUser =
     appMode === 'play'
       ? topColor === playUserColor
-      : puzzleDrill.active && activePuzzle
-        ? topColor === activePuzzle.sideToMove
-        : activeGame.userColor === topColor;
+      : appMode === 'carokann'
+        ? topColor === 'b'
+        : puzzleDrill.active && activePuzzle
+          ? topColor === activePuzzle.sideToMove
+          : activeGame.userColor === topColor;
   const bottomIsUser =
     appMode === 'play'
       ? bottomColor === playUserColor
-      : puzzleDrill.active && activePuzzle
-        ? bottomColor === activePuzzle.sideToMove
-        : activeGame.userColor === bottomColor;
+      : appMode === 'carokann'
+        ? bottomColor === 'b'
+        : puzzleDrill.active && activePuzzle
+          ? bottomColor === activePuzzle.sideToMove
+          : activeGame.userColor === bottomColor;
 
   const hintSquare = useMemo(() => {
+    if (appMode === 'carokann') {
+      return ckQuiz.active && ckQuiz.showHint && ckExpectedMoveDetails
+        ? ckExpectedMoveDetails.from
+        : null;
+    }
     if (appMode !== 'review') return null;
     if (puzzleDrill.active && puzzleDrill.showHint && activePuzzle) {
       return activePuzzle.solutionUci.slice(0, 2);
@@ -837,14 +1008,16 @@ export function App() {
       return currentMove.bestMoveUci.slice(0, 2);
     }
     return null;
-  }, [appMode, puzzleDrill, activePuzzle, retryState, currentMove]);
+  }, [appMode, ckQuiz, ckExpectedMoveDetails, puzzleDrill, activePuzzle, retryState, currentMove]);
 
   const isBoardInteractive =
     appMode === 'play'
       ? !playThinking && !playGameOver && !quizProgress
-      : puzzleDrill.active
-        ? puzzleDrill.status !== 'solved'
-        : retryState.active && retryState.status !== 'solved';
+      : appMode === 'carokann'
+        ? ckQuiz.active && ckQuiz.status !== 'complete'
+        : puzzleDrill.active
+          ? puzzleDrill.status !== 'solved'
+          : retryState.active && retryState.status !== 'solved';
 
   return (
     <div className="app-shell">
@@ -885,7 +1058,21 @@ export function App() {
                 }}
               >
                 <Swords size={14} />
-                <span>Play Coach</span>
+                <span>Play</span>
+              </button>
+              <button
+                id="mode-carokann-btn"
+                type="button"
+                role="tab"
+                aria-selected={appMode === 'carokann'}
+                className={`mode-tab ${appMode === 'carokann' ? 'active' : ''}`}
+                onClick={() => {
+                  setAppMode('carokann');
+                  setOrientation('b');
+                }}
+              >
+                <GraduationCap size={14} />
+                <span>Caro-Kann</span>
               </button>
             </div>
           </div>
@@ -978,9 +1165,11 @@ export function App() {
               onUserMove={
                 appMode === 'play'
                   ? handlePlayUserMove
-                  : puzzleDrill.active
-                    ? handlePuzzleMove
-                    : handleRetryMove
+                  : appMode === 'carokann'
+                    ? handleCkQuizMove
+                    : puzzleDrill.active
+                      ? handlePuzzleMove
+                      : handleRetryMove
               }
             />
           </div>
@@ -1069,6 +1258,59 @@ export function App() {
                 Next Critical Moment
               </button>
             </div>
+          ) : appMode === 'carokann' ? (
+            <div className="transport-bar">
+              <div className="transport-group">
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setCkStepIndex(0)}
+                  disabled={ckQuiz.active || ckStepIndex === 0}
+                  title="Start of line"
+                  aria-label="Start of line"
+                >
+                  <ChevronFirst size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setCkStepIndex((s) => Math.max(0, s - 1))}
+                  disabled={ckQuiz.active || ckStepIndex === 0}
+                  title="Previous move"
+                  aria-label="Previous move"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setCkStepIndex((s) => Math.min(selectedCkLine.steps.length, s + 1))}
+                  disabled={ckQuiz.active || ckStepIndex >= selectedCkLine.steps.length}
+                  title="Next move"
+                  aria-label="Next move"
+                >
+                  <ChevronRight size={18} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-icon"
+                  onClick={() => setCkStepIndex(selectedCkLine.steps.length)}
+                  disabled={ckQuiz.active || ckStepIndex >= selectedCkLine.steps.length}
+                  title="End of line"
+                  aria-label="End of line"
+                >
+                  <ChevronLast size={18} />
+                </button>
+              </div>
+              <button
+                type="button"
+                className="btn btn-ghost btn-compact"
+                onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+              >
+                <FlipVertical2 size={15} />
+                Flip
+              </button>
+            </div>
           ) : (
             <div className="transport-bar">
               <span style={{ fontSize: 12.5, color: 'var(--text-secondary)', paddingLeft: 6 }}>
@@ -1090,7 +1332,7 @@ export function App() {
           )}
         </section>
 
-        {/* Right: Review CoachPanel OR PlayCoachPanel */}
+        {/* Right: Review CoachPanel OR PlayCoachPanel OR CaroKannPanel */}
         {appMode === 'review' ? (
           <CoachPanel
             game={activeGame}
@@ -1159,6 +1401,31 @@ export function App() {
               }));
             }}
             onSelectPuzzleIndex={handleSelectPuzzleIndex}
+          />
+        ) : appMode === 'carokann' ? (
+          <CaroKannPanel
+            selectedLine={selectedCkLine}
+            stepIndex={ckStepIndex}
+            onSelectLine={(id) => {
+              setCkLineId(id);
+              setCkStepIndex(0);
+              setCkQuiz((prev) => ({ ...prev, active: false }));
+            }}
+            onSelectStep={(step) => setCkStepIndex(step)}
+            quizState={ckQuiz}
+            onStartQuiz={() => {
+              setOrientation('b');
+              setCkQuiz((prev) => ({
+                ...prev,
+                active: true,
+                expectedIndex: 1, // After 1. e4, Black plays 1... c6
+                status: 'prompt',
+                lastAttemptSan: null,
+                showHint: false,
+              }));
+            }}
+            onExitQuiz={() => setCkQuiz((prev) => ({ ...prev, active: false }))}
+            onToggleQuizHint={() => setCkQuiz((prev) => ({ ...prev, showHint: !prev.showHint }))}
           />
         ) : (
           <PlayCoachPanel
